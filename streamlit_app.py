@@ -38,7 +38,10 @@ with st.sidebar:
         if result is not None:
             st.session_state.book = result
             st.session_state.messages = []
-            st.success(f"Indexed {result['page_count']} pages, {result['chunk_count']} chunks.")
+            if result["already_indexed"]:
+                st.success(f"Already indexed: {result['filename']}. Reusing the existing book.")
+            else:
+                st.success(f"Indexed {result['page_count']} pages, {result['chunk_count']} chunks.")
     if "book" in st.session_state:
         st.write(st.session_state.book["filename"])
         st.caption(f"Book ID: {st.session_state.book['book_id']}")

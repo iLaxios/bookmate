@@ -1,0 +1,70 @@
+import sqlite3
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class IndexedBook:
+    fingerprint: str
+    book_id: str
+    filename: str
+    page_count: int
+    chunk_count: int
+    status: str
+
+
+class BookIndex:
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS books (
+                    fingerprint TEXT PRIMARY KEY,
+                    book_id TEXT NOT NULL UNIQUE,
+                    filename TEXT NOT NULL,
+                    page_count INTEGER NOT NULL,
+                    chunk_count INTEGER NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'ready'))
+                )
+                """
+            )
+
+    def find(self, fingerprint: str) -> IndexedBook | None:
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(
+                "SELECT fingerprint, book_id, filename, page_count, chunk_count, status "
+                "FROM books WHERE fingerprint = ?",
+                (fingerprint,),
+            ).fetchone()
+        return IndexedBook(*row) if row else None
+
+    def pending(self) -> list[IndexedBook]:
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute(
+                "SELECT fingerprint, book_id, filename, page_count, chunk_count, status "
+                "FROM books WHERE status = 'pending'"
+            ).fetchall()
+        return [IndexedBook(*row) for row in rows]
+
+    def add_pending(self, book: IndexedBook) -> None:
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "INSERT INTO books VALUES (?, ?, ?, ?, ?, 'pending')",
+                (book.fingerprint, book.book_id, book.filename, book.page_count, book.chunk_count),
+            )
+
+    def mark_ready(self, fingerprint: str) -> None:
+        with closing(sqlite3.connect(self.path)) as db, db:
+            cursor = db.execute(
+                "UPDATE books SET status = 'ready' WHERE fingerprint = ? AND status = 'pending'",
+                (fingerprint,),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("The pending book index entry is missing.")
+
+    def remove(self, fingerprint: str) -> None:
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM books WHERE fingerprint = ?", (fingerprint,))

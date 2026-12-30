@@ -1,4 +1,6 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -6,6 +8,7 @@ from uuid import uuid4
 import httpx
 import pymupdf
 import pytest
+import streamlit as st
 from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
@@ -18,6 +21,7 @@ from qdrant_client import QdrantClient
 from streamlit.testing.v1 import AppTest
 
 from bookmate.api import app
+from bookmate.book_index import BookIndex, IndexedBook
 from bookmate.config import Settings
 from bookmate.errors import BookNotFound
 from bookmate.factory import create_service
@@ -67,6 +71,7 @@ def service(tmp_path):
         QdrantBookStore(client),
         TopicEmbeddings(),
         FakeListChatModel(responses=["Apples grow in orchards. [Page 2]"]),
+        BookIndex(tmp_path / "qdrant" / "book_index.sqlite3"),
     )
     yield instance
     client.close()
@@ -162,7 +167,11 @@ def test_persistence_after_reopening_qdrant(service):
     reopened = QdrantClient(path=str(service.settings.vector_store_path))
     try:
         restored = BookService(
-            service.settings, QdrantBookStore(reopened), service.embeddings, service.llm
+            service.settings,
+            QdrantBookStore(reopened),
+            service.embeddings,
+            service.llm,
+            service.index,
         )
         result = restored.query(book["book_id"], "Where do apples grow?")
         assert result["sources"][0]["page"] == 2
@@ -187,6 +196,129 @@ def test_failed_indexing_removes_partial_collection(service, monkeypatch):
     with pytest.raises(RuntimeError, match="Disk write failed"):
         service.upload(pdf_bytes("Apples grow in orchards."), "book.pdf")
     assert not service.store.client.get_collections().collections
+
+
+def test_duplicate_upload_reuses_original_book_and_embeddings(api, service, monkeypatch):
+    content = pdf_bytes("", "Apples grow in orchards.")
+    embedding_calls = []
+    original = service.embeddings.embed_documents
+
+    def count_embeddings(texts):
+        embedding_calls.append(texts)
+        return original(texts)
+
+    monkeypatch.setattr(service.embeddings, "embed_documents", count_embeddings)
+    first = upload(api, content, "original.pdf")
+    second = upload(api, content, "renamed.pdf")
+    assert first.status_code == second.status_code == 201
+    assert first.json()["already_indexed"] is False
+    assert second.json() == {**first.json(), "already_indexed": True}
+    assert first.json()["filename"] == "original.pdf"
+    assert len(embedding_calls) == 1
+    assert len(service.store.client.get_collections().collections) == 1
+
+
+def test_duplicate_survives_restart_and_changed_settings_create_new_books(service):
+    content = pdf_bytes("Apples grow in orchards.")
+    first = service.upload(content, "book.pdf")
+    service.store.close()
+    reopened = QdrantClient(path=str(service.settings.vector_store_path))
+    try:
+        restored = BookService(
+            service.settings,
+            QdrantBookStore(reopened),
+            service.embeddings,
+            service.llm,
+            BookIndex(service.index.path),
+        )
+        assert restored.upload(content, "renamed.pdf") == {**first, "already_indexed": True}
+        restored.settings.embedding_model = "another-model"
+        changed_model = restored.upload(content, "book.pdf")
+        assert changed_model["book_id"] != first["book_id"]
+        restored.settings.embedding_model = "openai/text-embedding-3-small"
+        restored.settings.model_base_url = "https://another-provider.invalid/v1"
+        changed_provider = restored.upload(content, "book.pdf")
+        assert changed_provider["book_id"] not in {first["book_id"], changed_model["book_id"]}
+        restored.settings.model_base_url = "https://openrouter.ai/api/v1"
+        restored.settings.chunk_size = 900
+        different_chunks = BookService(
+            restored.settings,
+            restored.store,
+            restored.embeddings,
+            restored.llm,
+            restored.index,
+        )
+        changed_chunking = different_chunks.upload(content, "book.pdf")
+        assert changed_chunking["book_id"] not in {
+            first["book_id"],
+            changed_model["book_id"],
+            changed_provider["book_id"],
+        }
+        assert len(reopened.get_collections().collections) == 4
+    finally:
+        reopened.close()
+
+
+def test_concurrent_duplicate_uploads_create_one_collection(service, monkeypatch):
+    content = pdf_bytes("Apples grow in orchards.")
+    calls = []
+    original = service.embeddings.embed_documents
+
+    def count_embeddings(texts):
+        calls.append(texts)
+        return original(texts)
+
+    monkeypatch.setattr(service.embeddings, "embed_documents", count_embeddings)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: service.upload(content, "book.pdf"), range(2)))
+    assert len({result["book_id"] for result in results}) == 1
+    assert sorted(result["already_indexed"] for result in results) == [False, True]
+    assert len(calls) == 1
+    assert len(service.store.client.get_collections().collections) == 1
+
+
+def test_pending_index_is_recovered_after_interruption(service):
+    content = pdf_bytes("Apples grow in orchards.")
+    book_id = str(uuid4())
+    fingerprint = service.fingerprint(content)
+    service.index.add_pending(IndexedBook(fingerprint, book_id, "book.pdf", 1, 1, "pending"))
+    service.store.add(
+        book_id,
+        [Document(page_content="Apples", metadata={"page": 1, "filename": "book.pdf"})],
+        [[1.0, 0.1]],
+        service.settings.embedding_model,
+    )
+    recovered = BookService(
+        service.settings, service.store, service.embeddings, service.llm, service.index
+    )
+    assert recovered.index.find(fingerprint) is None
+    assert not service.store.client.collection_exists(service.store.collection_name(book_id))
+    assert recovered.upload(content, "book.pdf")["already_indexed"] is False
+
+
+def test_failed_book_index_finalization_allows_retry(service, monkeypatch):
+    content = pdf_bytes("Apples grow in orchards.")
+    original = service.index.mark_ready
+
+    def fail(_fingerprint):
+        raise RuntimeError("Index write failed")
+
+    monkeypatch.setattr(service.index, "mark_ready", fail)
+    with pytest.raises(RuntimeError, match="Index write failed"):
+        service.upload(content, "book.pdf")
+    assert service.index.find(service.fingerprint(content)) is None
+    assert not service.store.client.get_collections().collections
+    monkeypatch.setattr(service.index, "mark_ready", original)
+    assert service.upload(content, "book.pdf")["already_indexed"] is False
+
+
+def test_missing_collection_is_not_reported_as_successful_duplicate(api, service):
+    content = pdf_bytes("Apples grow in orchards.")
+    book = service.upload(content, "book.pdf")
+    service.store.delete(book["book_id"])
+    response = upload(api, content)
+    assert response.status_code == 409
+    assert "collection is missing" in response.json()["detail"]
 
 
 @pytest.mark.parametrize("base_url", ["https://models.invalid/api/v1", "http://localhost:1234/v1"])
@@ -329,7 +461,7 @@ def test_missing_model_credentials_report_generic_setting():
         create_model_providers(Settings(_env_file=None, model_api_key=""))
 
 
-def test_rag_accepts_alternative_store_and_models():
+def test_rag_accepts_alternative_store_and_models(tmp_path):
     class MemoryBookStore:
         def __init__(self):
             self.books = {}
@@ -347,6 +479,9 @@ def test_rag_accepts_alternative_store_and_models():
         def close(self):
             self.books.clear()
 
+        def delete(self, book_id):
+            self.books.pop(book_id, None)
+
     class CustomChat:
         def invoke(self, messages):
             from langchain_core.messages import AIMessage
@@ -355,7 +490,13 @@ def test_rag_accepts_alternative_store_and_models():
             return AIMessage(content="An orchard. [Page 1]")
 
     store = MemoryBookStore()
-    service = BookService(Settings(_env_file=None), store, TopicEmbeddings(), CustomChat())
+    service = BookService(
+        Settings(_env_file=None),
+        store,
+        TopicEmbeddings(),
+        CustomChat(),
+        BookIndex(tmp_path / "index.sqlite3"),
+    )
     book = service.upload(pdf_bytes("Apples grow in orchards."), "custom.pdf")
     result = service.query(book["book_id"], "Where do apples grow?")
     assert result["answer"] == "An orchard. [Page 1]"
@@ -410,6 +551,32 @@ def test_streamlit_initial_screen():
     assert screen.title[0].value == "Bookmate"
     assert screen.button[0].disabled
     assert screen.chat_input[0].disabled
+
+
+@pytest.mark.parametrize("already_indexed", [False, True])
+def test_streamlit_reports_indexing_outcome(monkeypatch, already_indexed):
+    class UploadedFile(BytesIO):
+        name = "renamed.pdf"
+
+    book = {
+        "book_id": str(uuid4()),
+        "filename": "original.pdf",
+        "page_count": 1,
+        "chunk_count": 1,
+        "already_indexed": already_indexed,
+    }
+
+    def respond(url, **kwargs):
+        return httpx.Response(201, request=httpx.Request("POST", url), json=book)
+
+    monkeypatch.setattr(st, "file_uploader", lambda *args, **kwargs: UploadedFile(b"fake"))
+    monkeypatch.setattr(httpx, "post", respond)
+    screen = AppTest.from_file("../streamlit_app.py").run()
+    screen.button[0].click().run()
+    assert not screen.exception
+    expected = "Already indexed" if already_indexed else "Indexed 1 pages"
+    assert expected in screen.success[0].value
+    assert screen.session_state.book == book
 
 
 def test_streamlit_answer_sources_and_api_failure(monkeypatch):

@@ -12,3 +12,7 @@ class EmbeddingModelMismatch(ValueError):
 
 class ModelProviderError(RuntimeError):
     pass
+
+
+class BookIndexError(RuntimeError):
+    pass

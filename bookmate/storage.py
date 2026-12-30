@@ -21,6 +21,8 @@ class BookStore(Protocol):
 
     def search(self, book_id: str, vector: list[float], limit: int) -> list[Document]: ...
 
+    def delete(self, book_id: str) -> None: ...
+
     def close(self) -> None: ...
 
 
@@ -96,6 +98,11 @@ class QdrantBookStore:
 
     def close(self) -> None:
         self.client.close()
+
+    def delete(self, book_id: str) -> None:
+        collection = self.collection_name(book_id)
+        if self.client.collection_exists(collection):
+            self.client.delete_collection(collection)
 
 
 def create_book_store(settings: Settings) -> BookStore:

@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from bookmate.config import get_settings
 from bookmate.errors import (
+    BookIndexError,
     BookNotFound,
     EmbeddingModelMismatch,
     InvalidBook,
@@ -44,6 +45,7 @@ class UploadResponse(BaseModel):
     filename: str
     page_count: int
     chunk_count: int
+    already_indexed: bool
 
 
 class QueryRequest(BaseModel):
@@ -80,6 +82,9 @@ def upload_book(service: Service, file: Annotated[UploadFile, File()]) -> dict:
         return service.upload(content, filename)
     except InvalidBook as exc:
         raise HTTPException(400, str(exc)) from exc
+    except BookIndexError as exc:
+        logger.error("Book index is inconsistent: %s", exc)
+        raise HTTPException(409, str(exc)) from exc
     except ModelProviderError as exc:
         logger.exception("Embedding provider request failed")
         raise HTTPException(

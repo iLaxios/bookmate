@@ -78,6 +78,23 @@ exclusively locked. Books persist under `data/qdrant` across API restarts.
 Keep the returned book ID to query a persisted book via the API. The UI's
 selected book and messages are session-only.
 
+### Duplicate uploads
+
+The app fingerprints the PDF bytes together with the embedding endpoint,
+embedding model, and chunking settings. It saves the fingerprint and book
+metadata in `book_index.sqlite3` inside `VECTOR_STORE_PATH`, alongside Qdrant.
+Uploading identical bytes with the same settings reuses the existing book ID
+and collection without generating embeddings again, even after a restart.
+The response retains the original upload's filename because that is the
+filename stored with the indexed passages.
+
+Different PDF bytes (even if the text looks identical), embedding endpoint or
+model, or chunking settings create a separate book. A renamed file with the
+same bytes is reused. Books indexed before this feature have no fingerprint:
+their collections and IDs remain usable, but the first re-upload is indexed
+again. Back up the SQLite index together with Qdrant data. Removing the index
+loses the ability to identify prior uploads, but does not delete collections.
+
 ## Integration boundaries
 
 - `rag.py`: book-scoped RAG workflow; depends on `EmbeddingProvider`,
@@ -105,7 +122,9 @@ curl -H 'Content-Type: application/json' \
   http://127.0.0.1:8000/query
 ```
 
-Upload returns `book_id`, `filename`, `page_count`, and `chunk_count`.
+Upload returns `book_id`, `filename`, `page_count`, `chunk_count`, and
+`already_indexed` (true when an existing book was reused). Uploads return 201
+for both new and reused books for compatibility.
 Query returns `book_id`, `answer`, and `sources` (page, filename, text).
 Sources are **retrieved passages**, not a guarantee that every passage
 supports every generated claim. The prompt asks the model to abstain when

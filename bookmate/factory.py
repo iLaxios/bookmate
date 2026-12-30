@@ -1,3 +1,4 @@
+from bookmate.book_index import BookIndex
 from bookmate.config import Settings
 from bookmate.providers import create_model_providers
 from bookmate.rag import BookService
@@ -10,7 +11,8 @@ def create_service(settings: Settings) -> BookService:
     embeddings, chat = create_model_providers(settings)
     store = create_book_store(settings)
     try:
-        return BookService(settings, store, embeddings, chat)
+        index = BookIndex(settings.vector_store_path / "book_index.sqlite3")
+        return BookService(settings, store, embeddings, chat, index)
     except Exception:
         store.close()
         raise
