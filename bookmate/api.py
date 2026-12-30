@@ -11,15 +11,18 @@ from bookmate.conversation import MAX_HISTORY_MESSAGES, ConversationMessage
 from bookmate.errors import (
     BookIndexError,
     BookNotFound,
+    BookSummaryError,
     EmbeddingModelMismatch,
     InvalidBook,
     ModelProviderError,
     QueryExpansionError,
     QueryRewriteError,
+    QuestionClassificationError,
     RerankingError,
 )
 from bookmate.factory import create_service
 from bookmate.rag import BookService
+from bookmate.relevance import Classification
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +45,12 @@ def get_service(request: Request) -> BookService:
 
 
 Service = Annotated[BookService, Depends(get_service)]
+
+
+def model_error_detail(exc: ModelProviderError) -> str:
+    if exc.status_code is not None:
+        return f"Model request failed. Provider returned HTTP {exc.status_code}."
+    return "Model request failed. Check API credentials and model."
 
 
 class UploadResponse(BaseModel):
@@ -69,6 +78,7 @@ class Source(BaseModel):
 class QueryResponse(BaseModel):
     book_id: UUID
     answer: str
+    classification: Classification
     sources: list[Source]
 
 
@@ -93,10 +103,11 @@ def upload_book(service: Service, file: Annotated[UploadFile, File()]) -> dict:
         logger.error("Book index is inconsistent: %s", exc)
         raise HTTPException(409, str(exc)) from exc
     except ModelProviderError as exc:
-        logger.exception("Embedding provider request failed")
-        raise HTTPException(
-            502, "Embedding request failed. Check API credentials and model."
-        ) from exc
+        logger.exception("Model provider request failed during indexing")
+        raise HTTPException(502, model_error_detail(exc)) from exc
+    except BookSummaryError as exc:
+        logger.exception("Book overview generation failed")
+        raise HTTPException(502, str(exc)) from exc
 
 
 @app.post("/query", response_model=QueryResponse)
@@ -109,7 +120,13 @@ def query_book(body: QueryRequest, service: Service) -> dict:
         raise HTTPException(409, str(exc)) from exc
     except ModelProviderError as exc:
         logger.exception("Model provider request failed")
-        raise HTTPException(502, "Model request failed. Check API credentials and model.") from exc
+        raise HTTPException(502, model_error_detail(exc)) from exc
+    except BookSummaryError as exc:
+        logger.exception("Book overview generation failed")
+        raise HTTPException(502, str(exc)) from exc
+    except QuestionClassificationError as exc:
+        logger.exception("Question classification failed")
+        raise HTTPException(502, str(exc)) from exc
     except QueryExpansionError as exc:
         logger.exception("Query expansion failed")
         raise HTTPException(502, str(exc)) from exc

@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
+from langchain_core.messages import AIMessage
 from langchain_core.tracers.langchain import wait_for_all_tracers
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langsmith import Client as LangSmithClient
@@ -29,6 +30,7 @@ from bookmate.errors import BookNotFound, ModelProviderError, RerankingError
 from bookmate.factory import create_service
 from bookmate.providers import create_model_providers
 from bookmate.rag import BookService
+from bookmate.relevance import MAX_BATCH_CHARS, BookRelevance
 from bookmate.storage import QdrantBookStore
 from bookmate.tracing import configure_tracing
 
@@ -40,6 +42,15 @@ class TopicEmbeddings(Embeddings):
     def embed_query(self, text: str) -> list[float]:
         lowered = text.lower()
         return [float("apple" in lowered), float("ocean" in lowered), 0.1]
+
+
+class FakeAnalysis:
+    def invoke(self, messages):
+        if messages[0].content.startswith("Summarize"):
+            return AIMessage(content="A book about apples and the ocean.")
+        if messages[0].content.startswith("Classify"):
+            return AIMessage(content='{"classification":"book_related"}')
+        raise AssertionError("Unexpected analysis prompt")
 
 
 def pdf_bytes(*pages: str, encrypted: bool = False) -> bytes:
@@ -85,6 +96,7 @@ def service(tmp_path, monkeypatch):
         TopicEmbeddings(),
         FakeListChatModel(responses=["Apples grow in orchards. [Page 2]"]),
         BookIndex(tmp_path / "qdrant" / "book_index.sqlite3"),
+        FakeAnalysis(),
     )
     yield instance
     client.close()
@@ -195,6 +207,12 @@ def test_follow_up_rewrites_search_and_uses_passages_as_evidence(api, service, m
     search_questions = []
     original_expand = service.search.expand_query
     original_rerank = service.search.rerank
+    classifications = []
+
+    class CaptureAnalysis(FakeAnalysis):
+        def invoke(self, messages):
+            classifications.append(json.loads(messages[1].content))
+            return super().invoke(messages)
 
     class CapturePrompt(BaseCallbackHandler):
         def on_chat_model_start(self, serialized, messages, **kwargs):
@@ -209,6 +227,7 @@ def test_follow_up_rewrites_search_and_uses_passages_as_evidence(api, service, m
         return original_rerank(question, candidates, limit)
 
     service.llm.callbacks = [CapturePrompt()]
+    service.relevance.llm = CaptureAnalysis()
     monkeypatch.setattr(service.search, "expand_query", expand)
     monkeypatch.setattr(service.search, "rerank", rerank)
     response = api.post(
@@ -216,6 +235,10 @@ def test_follow_up_rewrites_search_and_uses_passages_as_evidence(api, service, m
         json={"book_id": book["book_id"], "question": "Give me more details.", "history": history},
     )
     assert response.status_code == 200
+    assert response.json()["classification"] == "book_related"
+    assert classifications == [
+        {"question": rewritten, "book_overview": "A book about apples and the ocean."}
+    ]
     assert search_questions == [("expand", rewritten), ("rerank", rewritten)]
     assert json.loads(prompts[0][1].content) == {
         "question": "Give me more details.",
@@ -308,6 +331,167 @@ def test_rewrite_provider_error_is_reported(api, service):
     assert "Model request failed" in response.json()["detail"]
 
 
+@pytest.mark.parametrize(
+    ("label", "answer"),
+    [
+        ("off_topic", "I can help with questions about the selected book."),
+        ("unclear", "Could you clarify your question about the selected book?"),
+    ],
+)
+def test_classification_routes_without_retrieval(api, service, monkeypatch, label, answer):
+    book = upload(api, pdf_bytes("Apples grow in orchards.")).json()
+
+    class Classification:
+        def invoke(self, messages):
+            return AIMessage(content=json.dumps({"classification": label}))
+
+    service.relevance.llm = Classification()
+    expand = MagicMock()
+    monkeypatch.setattr(service.search, "expand_query", expand)
+    response = api.post("/query", json={"book_id": book["book_id"], "question": "Question?"})
+    assert response.status_code == 200
+    assert response.json()["classification"] == label
+    assert response.json()["answer"] == answer
+    assert response.json()["sources"] == []
+    expand.assert_not_called()
+
+
+def test_related_question_without_passages_reports_insufficient_evidence(api, service, monkeypatch):
+    book = upload(api, pdf_bytes("Apples grow in orchards.")).json()
+    monkeypatch.setattr(service.search, "candidates", lambda *args: [])
+    response = api.post("/query", json={"book_id": book["book_id"], "question": "Apples?"})
+    assert response.status_code == 200
+    assert response.json()["classification"] == "book_related"
+    assert (
+        response.json()["answer"] == "I couldn't find enough information in the retrieved passages."
+    )
+    assert response.json()["sources"] == []
+
+
+@pytest.mark.parametrize(
+    "answer", ["invalid", "{}", '{"classification":"unknown"}', '{"classification":null}']
+)
+def test_invalid_classification_reports_error_without_search(api, service, monkeypatch, answer):
+    book = upload(api, pdf_bytes("Apples grow in orchards.")).json()
+    service.relevance.llm = MagicMock()
+    service.relevance.llm.invoke.return_value = AIMessage(content=answer)
+    expand = MagicMock()
+    monkeypatch.setattr(service.search, "expand_query", expand)
+    response = api.post("/query", json={"book_id": book["book_id"], "question": "Apples?"})
+    assert response.status_code == 502
+    assert "invalid question classification" in response.json()["detail"]
+    expand.assert_not_called()
+
+
+def test_classification_provider_error_is_reported(api, service):
+    book = upload(api, pdf_bytes("Apples grow in orchards.")).json()
+    service.relevance.llm = MagicMock()
+    service.relevance.llm.invoke.side_effect = ModelProviderError("Provider unavailable")
+    response = api.post("/query", json={"book_id": book["book_id"], "question": "Apples?"})
+    assert response.status_code == 502
+    assert "Model request failed" in response.json()["detail"]
+
+
+def test_classification_provider_status_is_reported_without_raw_error(api, service):
+    book = upload(api, pdf_bytes("Apples grow in orchards.")).json()
+    service.relevance.llm = MagicMock()
+    service.relevance.llm.invoke.side_effect = ModelProviderError(
+        "private upstream details", status_code=429
+    )
+    response = api.post("/query", json={"book_id": book["book_id"], "question": "Apples?"})
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Model request failed. Provider returned HTTP 429."
+
+
+def test_invalid_summary_fails_upload_without_partial_index(api, service):
+    service.relevance.llm = MagicMock()
+    service.relevance.llm.invoke.return_value = AIMessage(content=" ")
+    response = upload(api, pdf_bytes("Apples grow in orchards."))
+    assert response.status_code == 502
+    assert "invalid book overview" in response.json()["detail"]
+    assert not service.store.client.get_collections().collections
+
+
+def test_summary_batches_all_text_and_reduces():
+    seen = []
+
+    class Summarizer:
+        def invoke(self, messages):
+            text = json.loads(messages[1].content)["text"]
+            seen.append(text)
+            return AIMessage(content=f"Summary {len(seen)}")
+
+    documents = [
+        Document(page_content="a" * 20000, metadata={"page": 1}),
+        Document(page_content="b" * 20000, metadata={"page": 2}),
+    ]
+    assert BookRelevance(Summarizer()).summarize(documents) == "Summary 3"
+    assert len(seen) == 3
+    assert seen[0] == "a" * 20000
+    assert seen[1] == "b" * 20000
+    assert seen[2] == "Summary 1\n\nSummary 2"
+    assert all(len(batch) <= MAX_BATCH_CHARS for batch in seen)
+
+
+def test_existing_book_summary_is_created_once_without_reembedding(api, service, monkeypatch):
+    book = upload(api, pdf_bytes("Apples grow in orchards.")).json()
+    service.index.remove_summary(book["book_id"])
+    summarize = MagicMock(wraps=service.relevance.summarize)
+    embeddings = MagicMock(wraps=service.embeddings.embed_documents)
+    monkeypatch.setattr(service.relevance, "summarize", summarize)
+    monkeypatch.setattr(service.embeddings, "embed_documents", embeddings)
+    for _ in range(2):
+        response = api.post("/query", json={"book_id": book["book_id"], "question": "Apples?"})
+        assert response.status_code == 200
+    assert summarize.call_count == 1
+    embeddings.assert_not_called()
+    assert BookIndex(service.index.path).get_summary(book["book_id"]) is not None
+
+
+def test_legacy_collection_without_index_record_gets_summary(service):
+    book_id = str(uuid4())
+    chunks = [Document(page_content="Apples grow in orchards.", metadata={"page": 1})]
+    chunks[0].metadata["filename"] = "legacy.pdf"
+    service.store.add(book_id, chunks, [[1.0, 0.0, 0.1]], service.settings.embedding_model)
+    result = service.query(book_id, "Apples?")
+    assert result["classification"] == "book_related"
+    assert service.index.get_summary(book_id) is not None
+
+
+def test_concurrent_first_queries_create_only_one_summary(service, monkeypatch):
+    book = service.upload(pdf_bytes("Apples grow in orchards."), "book.pdf")
+    service.index.remove_summary(book["book_id"])
+    summarize = MagicMock(wraps=service.relevance.summarize)
+    monkeypatch.setattr(service.relevance, "summarize", summarize)
+    state = {"book_id": book["book_id"], "search_question": "Apples?"}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: service.classify_question(state), range(2)))
+    assert results == [{"classification": "book_related"}] * 2
+    assert summarize.call_count == 1
+
+
+def test_summaries_are_scoped_to_book(api, service):
+    class TextAnalysis(FakeAnalysis):
+        def __init__(self):
+            self.seen = []
+
+        def invoke(self, messages):
+            payload = json.loads(messages[1].content)
+            if messages[0].content.startswith("Summarize"):
+                return AIMessage(content=payload["text"])
+            self.seen.append(payload["book_overview"])
+            return super().invoke(messages)
+
+    analysis = TextAnalysis()
+    service.relevance.llm = analysis
+    first = upload(api, pdf_bytes("Apples grow in orchards.")).json()
+    second = upload(api, pdf_bytes("The ocean is salty.")).json()
+    for book in (first, second):
+        response = api.post("/query", json={"book_id": book["book_id"], "question": "What?"})
+        assert response.status_code == 200
+    assert analysis.seen == ["Apples grow in orchards.", "The ocean is salty."]
+
+
 def test_persistence_after_reopening_qdrant(service):
     book = service.upload(pdf_bytes("", "Apples grow in orchards."), "persistent.pdf")
     service.store.close()
@@ -319,6 +503,7 @@ def test_persistence_after_reopening_qdrant(service):
             service.embeddings,
             service.llm,
             service.index,
+            service.relevance.llm,
         )
         result = restored.query(book["book_id"], "Where do apples grow?")
         assert result["sources"][0]["page"] == 2
@@ -377,6 +562,7 @@ def test_duplicate_survives_restart_and_changed_settings_create_new_books(servic
             service.embeddings,
             service.llm,
             BookIndex(service.index.path),
+            service.relevance.llm,
         )
         assert restored.upload(content, "renamed.pdf") == {**first, "already_indexed": True}
         restored.settings.embedding_model = "another-model"
@@ -394,6 +580,7 @@ def test_duplicate_survives_restart_and_changed_settings_create_new_books(servic
             restored.embeddings,
             restored.llm,
             restored.index,
+            restored.relevance.llm,
         )
         changed_chunking = different_chunks.upload(content, "book.pdf")
         assert changed_chunking["book_id"] not in {
@@ -429,6 +616,7 @@ def test_pending_index_is_recovered_after_interruption(service):
     book_id = str(uuid4())
     fingerprint = service.fingerprint(content)
     service.index.add_pending(IndexedBook(fingerprint, book_id, "book.pdf", 1, 1, "pending"))
+    service.index.save_summary(book_id, "Partial overview")
     service.store.add(
         book_id,
         [Document(page_content="Apples", metadata={"page": 1, "filename": "book.pdf"})],
@@ -436,9 +624,15 @@ def test_pending_index_is_recovered_after_interruption(service):
         service.settings.embedding_model,
     )
     recovered = BookService(
-        service.settings, service.store, service.embeddings, service.llm, service.index
+        service.settings,
+        service.store,
+        service.embeddings,
+        service.llm,
+        service.index,
+        service.relevance.llm,
     )
     assert recovered.index.find(fingerprint) is None
+    assert recovered.index.get_summary(book_id) is None
     assert not service.store.client.collection_exists(service.store.collection_name(book_id))
     assert recovered.upload(content, "book.pdf")["already_indexed"] is False
 
@@ -802,13 +996,21 @@ def test_generic_model_endpoint_and_provider_errors(tmp_path, monkeypatch, base_
                 },
             )
         assert request.url.path.endswith("/chat/completions")
-        assert body["model"] == "chat-test"
+        is_summary = body["messages"][0]["content"].startswith("Summarize")
+        is_classification = body["messages"][0]["content"].startswith("Classify")
+        assert body["model"] == (
+            "analysis-test" if is_summary or is_classification else "chat-test"
+        )
         is_expansion = "Generate exactly three" in body["messages"][0]["content"]
         is_rerank = "Rank the supplied passages" in body["messages"][0]["content"]
         if is_rerank:
             ranking_input = json.loads(body["messages"][1]["content"])
             assert len(ranking_input["passages"]) == 2
-        if is_expansion:
+        if is_summary:
+            message = "A book about apples and the ocean."
+        elif is_classification:
+            message = '{"classification":"book_related"}'
+        elif is_expansion:
             message = json.dumps(
                 {"queries": ["find the place", "identify the location", "where is it"]}
             )
@@ -839,6 +1041,7 @@ def test_generic_model_endpoint_and_provider_errors(tmp_path, monkeypatch, base_
         model_api_key="offline-test",
         model_base_url=base_url,
         chat_model="chat-test",
+        analysis_model="analysis-test",
         embedding_model="embedding-test",
         tracing_enabled=False,
         retrieval_k=1,
@@ -865,7 +1068,9 @@ def test_generic_model_endpoint_and_provider_errors(tmp_path, monkeypatch, base_
                 assert result.json()["answer"] == "An orchard. [Page 1]"
                 path_prefix = httpx.URL(base_url).path
                 assert [path for path, _ in requests] == [
+                    f"{path_prefix}/chat/completions",
                     f"{path_prefix}/embeddings",
+                    f"{path_prefix}/chat/completions",
                     f"{path_prefix}/chat/completions",
                     f"{path_prefix}/embeddings",
                     f"{path_prefix}/embeddings",
@@ -875,7 +1080,11 @@ def test_generic_model_endpoint_and_provider_errors(tmp_path, monkeypatch, base_
                     f"{path_prefix}/chat/completions",
                 ]
                 failing = "embeddings"
-                assert upload(api, pdf_bytes("More text")).status_code == 502
+                embedding_failure = upload(api, pdf_bytes("More text"))
+                assert embedding_failure.status_code == 502
+                assert embedding_failure.json()["detail"] == (
+                    "Model request failed. Provider returned HTTP 401."
+                )
                 assert (
                     api.post(
                         "/query", json={"book_id": book["book_id"], "question": "Where?"}
@@ -888,7 +1097,7 @@ def test_generic_model_endpoint_and_provider_errors(tmp_path, monkeypatch, base_
                 )
                 assert chat_failure.status_code == 502
                 assert chat_failure.json()["detail"] == (
-                    "Model request failed. Check API credentials and model."
+                    "Model request failed. Provider returned HTTP 401."
                 )
         finally:
             instance.store.close()
@@ -984,6 +1193,7 @@ def test_rag_accepts_alternative_store_and_models(tmp_path):
         TopicEmbeddings(),
         CustomChat(),
         BookIndex(tmp_path / "index.sqlite3"),
+        FakeAnalysis(),
     )
     book = service.upload(pdf_bytes("Apples grow in orchards."), "custom.pdf")
     result = service.query(book["book_id"], "Where do apples grow?")
@@ -1079,6 +1289,9 @@ def test_langsmith_records_ingestion_and_query_without_network(service, monkeypa
         "answer_book_question",
         "rewrite_question",
         "rewrite_follow_up",
+        "summarize_book",
+        "classify_question",
+        "classify_book_question",
         "retrieve",
         "generate",
         "retrieve_book_passages",

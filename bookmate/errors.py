@@ -11,7 +11,9 @@ class EmbeddingModelMismatch(ValueError):
 
 
 class ModelProviderError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class BookIndexError(RuntimeError):
@@ -27,4 +29,12 @@ class QueryExpansionError(RuntimeError):
 
 
 class QueryRewriteError(RuntimeError):
+    pass
+
+
+class BookSummaryError(RuntimeError):
+    pass
+
+
+class QuestionClassificationError(RuntimeError):
     pass

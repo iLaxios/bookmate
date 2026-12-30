@@ -31,6 +31,32 @@ class BookIndex:
                 )
                 """
             )
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS book_summaries (
+                    book_id TEXT PRIMARY KEY,
+                    summary TEXT NOT NULL
+                )
+                """
+            )
+
+    def get_summary(self, book_id: str) -> str | None:
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(
+                "SELECT summary FROM book_summaries WHERE book_id = ?", (book_id,)
+            ).fetchone()
+        return row[0] if row else None
+
+    def save_summary(self, book_id: str, summary: str) -> None:
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "INSERT INTO book_summaries (book_id, summary) VALUES (?, ?)",
+                (book_id, summary),
+            )
+
+    def remove_summary(self, book_id: str) -> None:
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM book_summaries WHERE book_id = ?", (book_id,))
 
     def find(self, fingerprint: str) -> IndexedBook | None:
         with closing(sqlite3.connect(self.path)) as db:

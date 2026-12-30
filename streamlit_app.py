@@ -13,7 +13,7 @@ base_url = settings.api_base_url.rstrip("/")
 
 def api_request(path: str, **kwargs) -> dict | None:
     try:
-        response = httpx.post(f"{base_url}{path}", timeout=180, **kwargs)
+        response = httpx.post(f"{base_url}{path}", timeout=1800, **kwargs)
         response.raise_for_status()
         return response.json()
     except httpx.HTTPStatusError as exc:
@@ -86,7 +86,8 @@ if question:
             )
         if result is not None:
             st.markdown(result["answer"])
-            show_sources(result["sources"])
+            if result["sources"]:
+                show_sources(result["sources"])
             st.session_state.messages.extend(
                 [
                     {"role": "user", "content": question},

@@ -15,7 +15,8 @@ class Settings(BaseSettings):
         default="https://openrouter.ai/api/v1",
         validation_alias=AliasChoices("MODEL_BASE_URL", "OPENROUTER_BASE_URL"),
     )
-    chat_model: str = "openai/gpt-4o-mini"
+    chat_model: str = "google/gemma-4-31b-it:free"
+    analysis_model: str = "nvidia/nemotron-3.5-lightning:free"
     embedding_model: str = "openai/text-embedding-3-small"
     tracing_enabled: bool = Field(
         default=False, validation_alias=AliasChoices("TRACING_ENABLED", "LANGSMITH_TRACING")
