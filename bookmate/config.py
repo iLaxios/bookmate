@@ -47,11 +47,14 @@ class Settings(BaseSettings):
     chunk_size: int = Field(default=1000, gt=0)
     chunk_overlap: int = Field(default=150, ge=0)
     retrieval_k: int = Field(default=4, gt=0)
+    retrieval_candidates: int = Field(default=20, ge=1, le=50)
 
     @model_validator(mode="after")
     def validate_chunking(self) -> "Settings":
         if self.chunk_overlap >= self.chunk_size:
             raise ValueError("CHUNK_OVERLAP must be smaller than CHUNK_SIZE")
+        if self.retrieval_k > self.retrieval_candidates:
+            raise ValueError("RETRIEVAL_K must not exceed RETRIEVAL_CANDIDATES")
         if bool(self.tracing_agent_id) != bool(self.tracing_agent_environment):
             raise ValueError("Both TRACING_AGENT_ID and TRACING_AGENT_ENVIRONMENT are required")
         return self

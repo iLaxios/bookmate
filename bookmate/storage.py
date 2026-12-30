@@ -21,6 +21,8 @@ class BookStore(Protocol):
 
     def search(self, book_id: str, vector: list[float], limit: int) -> list[Document]: ...
 
+    def all_chunks(self, book_id: str) -> list[Document]: ...
+
     def delete(self, book_id: str) -> None: ...
 
     def close(self) -> None: ...
@@ -85,16 +87,31 @@ class QdrantBookStore:
             limit=limit,
             with_payload=True,
         )
+        return [self._document(point) for point in results.points]
+
+    @staticmethod
+    def _document(point: models.ScoredPoint | models.Record) -> Document:
+        payload = point.payload or {}
+        return Document(
+            id=str(point.id),
+            page_content=payload["text"],
+            metadata={"page": payload["page"], "filename": payload["filename"]},
+        )
+
+    def all_chunks(self, book_id: str) -> list[Document]:
         documents = []
-        for point in results.points:
-            payload = point.payload or {}
-            documents.append(
-                Document(
-                    page_content=payload["text"],
-                    metadata={"page": payload["page"], "filename": payload["filename"]},
-                )
+        offset = None
+        while True:
+            points, offset = self.client.scroll(
+                collection_name=self.collection_name(book_id),
+                limit=256,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
             )
-        return documents
+            documents.extend(self._document(point) for point in points)
+            if offset is None:
+                return documents
 
     def close(self) -> None:
         self.client.close()

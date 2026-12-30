@@ -101,6 +101,7 @@ def test_upload_query_page_references_and_book_isolation(api, service):
     assert second.status_code == 201
 
     prompts = []
+    service.llm.responses = ['{"ranking":[1,2]}', "Apples grow in orchards. [Page 2]"]
     service.llm.callbacks = []
     from langchain_core.callbacks import BaseCallbackHandler
 
@@ -119,10 +120,11 @@ def test_upload_query_page_references_and_book_isolation(api, service):
     assert result["sources"] == [
         {"page": 2, "filename": "book.pdf", "text": "Apples grow in orchards."}
     ]
-    assert "ONLY the supplied book passages" in prompts[0].content
-    assert "Apples grow in orchards." in prompts[1].content
-    assert "purple" not in prompts[1].content
-    assert "ocean" not in prompts[1].content
+    assert "Rank the supplied passages" in prompts[0].content
+    assert "ONLY the supplied book passages" in prompts[-2].content
+    assert "Apples grow in orchards." in prompts[-1].content
+    assert "purple" not in prompts[-1].content
+    assert "ocean" not in prompts[-1].content
 
 
 @pytest.mark.parametrize(
@@ -323,6 +325,108 @@ def test_missing_collection_is_not_reported_as_successful_duplicate(api, service
     assert "collection is missing" in response.json()["detail"]
 
 
+def test_hybrid_search_finds_keyword_missed_by_vector_and_reranks(service):
+    from langchain_core.messages import AIMessage
+
+    book_id = str(uuid4())
+    chunks = [
+        Document(
+            page_content=f"Unique topiczz{i} detail.",
+            metadata={"page": i + 1, "filename": "book.pdf"},
+        )
+        for i in range(25)
+    ]
+    service.store.add(book_id, chunks, [[1.0, 0.0, 0.1]] * 25, service.settings.embedding_model)
+    vector_hits = service.store.search(book_id, [1.0, 0.0, 0.1], 4)
+    seen = {doc.id for doc in vector_hits}
+    target = next(doc for doc in service.store.all_chunks(book_id) if doc.id not in seen)
+    term = target.page_content.split()[1]
+    captured = []
+
+    class KeywordReranker:
+        def invoke(self, messages):
+            payload = json.loads(messages[1].content)
+            captured.extend(payload["passages"])
+            ranked = sorted(payload["passages"], key=lambda passage: term not in passage["text"])
+            return AIMessage(content=json.dumps({"ranking": [item["id"] for item in ranked]}))
+
+    service.settings.retrieval_candidates = 4
+    service.search.llm = KeywordReranker()
+    result = service.query(book_id, term)
+    assert len(captured) == 4
+    assert result["sources"] == [
+        {"page": target.metadata["page"], "filename": "book.pdf", "text": target.page_content}
+    ]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ["not json", "{}", '{"ranking":[1]}', '{"ranking":[1,1]}', '{"ranking":[true,2]}'],
+)
+def test_invalid_reranking_returns_explicit_error(api, service, answer):
+    service.llm.responses = [answer]
+    book = upload(api, pdf_bytes("Apples grow in orchards.", "The ocean is salty.")).json()
+    response = api.post("/query", json={"book_id": book["book_id"], "question": "Apples?"})
+    assert response.status_code == 502
+    assert "invalid passage ranking" in response.json()["detail"]
+
+
+def test_rerank_selects_best_candidate_and_cites_original_page(api, service):
+    book = upload(api, pdf_bytes("Apples grow in orchards.", "The ocean is salty.")).json()
+    service.llm.responses = ['{"ranking":[2,1]}', "The ocean is salty. [Page 2]"]
+    response = api.post("/query", json={"book_id": book["book_id"], "question": "Apples?"})
+    assert response.status_code == 200
+    assert response.json()["sources"] == [
+        {"page": 2, "filename": "book.pdf", "text": "The ocean is salty."}
+    ]
+    assert response.json()["answer"].endswith("[Page 2]")
+
+
+def test_keyword_index_loads_all_pages_of_existing_collection(service):
+    book_id = str(uuid4())
+    chunks = [
+        Document(
+            page_content=f"Passage unique{i}",
+            metadata={"page": i + 1, "filename": "book.pdf"},
+        )
+        for i in range(300)
+    ]
+    service.store.add(book_id, chunks, [[1.0, 0.0, 0.1]] * 300, service.settings.embedding_model)
+    assert len(service.store.all_chunks(book_id)) == 300
+    hits = service.search.candidates(book_id, "unique299", [1.0, 0.0, 0.1], 4)
+    assert any("unique299" in doc.page_content for doc in hits)
+
+
+def test_rerank_limits_candidates_to_twenty_and_context_to_four(service):
+    from langchain_core.messages import AIMessage
+
+    book_id = str(uuid4())
+    chunks = [
+        Document(
+            page_content=f"An example passage {i}.",
+            metadata={"page": i + 1, "filename": "book.pdf"},
+        )
+        for i in range(25)
+    ]
+    service.store.add(book_id, chunks, [[1.0, 0.0, 0.1]] * 25, service.settings.embedding_model)
+    service.settings.retrieval_k = 4
+    captured = []
+
+    class RankingChat:
+        def invoke(self, messages):
+            payload = json.loads(messages[1].content)
+            captured.extend(payload["passages"])
+            return AIMessage(content=json.dumps({"ranking": list(range(20, 0, -1))}))
+
+    service.search.llm = RankingChat()
+    result = service.query(book_id, "example")
+    assert len(captured) == 20
+    assert len(result["sources"]) == 4
+    assert [source["page"] for source in result["sources"]] == [
+        item["page"] for item in reversed(captured[-4:])
+    ]
+
+
 @pytest.mark.parametrize("base_url", ["https://models.invalid/api/v1", "http://localhost:1234/v1"])
 def test_generic_model_endpoint_and_provider_errors(tmp_path, monkeypatch, base_url):
     requests = []
@@ -349,6 +453,11 @@ def test_generic_model_endpoint_and_provider_errors(tmp_path, monkeypatch, base_
             )
         assert request.url.path.endswith("/chat/completions")
         assert body["model"] == "chat-test"
+        is_rerank = "Rank the supplied passages" in body["messages"][0]["content"]
+        if is_rerank:
+            ranking_input = json.loads(body["messages"][1]["content"])
+            assert len(ranking_input["passages"]) == 2
+        message = '{"ranking":[1,2]}' if is_rerank else "An orchard. [Page 1]"
         return httpx.Response(
             200,
             json={
@@ -359,7 +468,7 @@ def test_generic_model_endpoint_and_provider_errors(tmp_path, monkeypatch, base_
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": "An orchard. [Page 1]"},
+                        "message": {"role": "assistant", "content": message},
                         "finish_reason": "stop",
                     }
                 ],
@@ -374,6 +483,7 @@ def test_generic_model_endpoint_and_provider_errors(tmp_path, monkeypatch, base_
         chat_model="chat-test",
         embedding_model="embedding-test",
         tracing_enabled=False,
+        retrieval_k=1,
     )
     with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
         monkeypatch.setattr(
@@ -389,7 +499,9 @@ def test_generic_model_endpoint_and_provider_errors(tmp_path, monkeypatch, base_
         monkeypatch.setattr("bookmate.api.get_settings", lambda: settings)
         try:
             with TestClient(app) as api:
-                book = upload(api, pdf_bytes("Apples grow in orchards.")).json()
+                book = upload(
+                    api, pdf_bytes("Apples grow in orchards.", "The ocean is salty.")
+                ).json()
                 result = api.post("/query", json={"book_id": book["book_id"], "question": "Where?"})
                 assert result.status_code == 200
                 assert result.json()["answer"] == "An orchard. [Page 1]"
@@ -397,6 +509,7 @@ def test_generic_model_endpoint_and_provider_errors(tmp_path, monkeypatch, base_
                 assert [path for path, _ in requests] == [
                     f"{path_prefix}/embeddings",
                     f"{path_prefix}/embeddings",
+                    f"{path_prefix}/chat/completions",
                     f"{path_prefix}/chat/completions",
                 ]
                 failing = "embeddings"
@@ -469,6 +582,8 @@ def test_rag_accepts_alternative_store_and_models(tmp_path):
             self.books = {}
 
         def add(self, book_id, chunks, vectors, embedding_model):
+            for chunk in chunks:
+                chunk.id = str(uuid4())
             self.books[book_id] = (chunks, vectors, embedding_model)
 
         def validate_book(self, book_id, embedding_model):
@@ -477,6 +592,9 @@ def test_rag_accepts_alternative_store_and_models(tmp_path):
 
         def search(self, book_id, vector, limit):
             return self.books[book_id][0][:limit]
+
+        def all_chunks(self, book_id):
+            return self.books[book_id][0]
 
         def close(self):
             self.books.clear()
@@ -587,6 +705,8 @@ def test_langsmith_records_ingestion_and_query_without_network(service, monkeypa
         "retrieve",
         "generate",
         "retrieve_book_passages",
+        "hybrid_search",
+        "rerank_passages",
         "embed_question",
     } <= names
     assert update_run.called

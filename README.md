@@ -30,6 +30,8 @@ local `.env` in the project root (the application loads it automatically):
 | `TRACING_AGENT_ENVIRONMENT` | Optional LangSmith agent environment; requires `TRACING_AGENT_ID` |
 | `VECTOR_STORE_PATH` | `./data/qdrant` |
 | `API_BASE_URL` | UI's backend URL, `http://127.0.0.1:8000` |
+| `RETRIEVAL_CANDIDATES` | Maximum fused passages considered for reranking; default `20`, maximum `50` |
+| `RETRIEVAL_K` | Final passages used to answer; default `4`, no greater than `RETRIEVAL_CANDIDATES` |
 
 Chat and embeddings use the configured endpoint, key, and model names. The
 defaults preserve the original OpenRouter setup. To use another
@@ -82,9 +84,22 @@ question. API docs: http://127.0.0.1:8000/docs.
 1. The PDF loader extracts text with original, one-based PDF page numbers.
 2. The text splitter splits each page into overlapping chunks.
 3. The embedding provider embeds chunks; the book store persists them per upload.
-4. The RAG workflow retrieves passages from only that book, then asks the chat model
-   to answer exclusively from them and cite `[Page N]`.
-5. The UI displays the answer and retrieved passages for inspection.
+4. The RAG workflow combines semantic search with BM25 keyword search over
+   the selected book, fuses the rankings, and uses the chat model to rerank
+   candidates when there are more than `RETRIEVAL_K` passages.
+5. The chat model answers exclusively from the selected passages and cites `[Page N]`.
+6. The UI displays the answer and retrieved passages for inspection.
+
+Keyword indexes are built in memory from the stored chunks on first search
+and cached for up to four books. Existing collections do not need re-uploading
+or re-embedding. This simple local index scans a book's chunks when first
+building the index and keeps them in memory; it is intended for small/local use.
+The reranker sends up to `RETRIEVAL_CANDIDATES` passages and the question to the
+configured chat model in an additional request. This increases latency, cost,
+and text sent to the model provider. If the provider fails or returns an
+invalid ranking, the API reports an error instead of silently skipping reranking.
+If there are no more candidates than `RETRIEVAL_K`, reranking is unnecessary
+and no additional model call is made.
 
 Qdrant runs embedded, without Docker or a separate server. Run **one API
 process only**, with no multiple workers: the local storage path is
@@ -116,6 +131,7 @@ loses the ability to identify prior uploads, but does not delete collections.
 - `providers.py`: model contracts, current API-compatible adapters, and
   translation of SDK errors into `ModelProviderError`.
 - `storage.py`: book-store contract and current Qdrant implementation.
+- `search.py`: book-scoped keyword/semantic fusion and model-based reranking.
 - `documents.py`: PDF extraction library integration.
 - `tracing.py`: tracing library integration behind the generic `trace` hook.
 - `factory.py`: composition root that selects and wires the integrations.
@@ -158,7 +174,7 @@ and real local Qdrant. They require no real API keys and send no external reques
 ## Deliberate limits
 
 - Text-based PDF only, up to 20 MiB by default (`MAX_UPLOAD_BYTES`).
-- No OCR, conversation memory, streaming, reranking, authentication, or deletion UI yet.
+- No OCR, conversation memory, streaming, authentication, or deletion UI yet.
 - Each question is independent, even though the UI displays previous messages.
 - Small/local prototype: extraction, embeddings, and indexing are synchronous
   and held in memory. No background job queue or production upload hardening.

@@ -16,3 +16,7 @@ class ModelProviderError(RuntimeError):
 
 class BookIndexError(RuntimeError):
     pass
+
+
+class RerankingError(RuntimeError):
+    pass

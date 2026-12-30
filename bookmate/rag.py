@@ -14,6 +14,7 @@ from bookmate.config import Settings
 from bookmate.documents import load_pdf
 from bookmate.errors import BookIndexError, BookNotFound, InvalidBook
 from bookmate.providers import ChatProvider, EmbeddingProvider
+from bookmate.search import HybridSearch
 from bookmate.storage import BookStore
 from bookmate.tracing import trace
 
@@ -38,6 +39,7 @@ class BookService:
         self.store = store
         self.embeddings = embeddings
         self.llm = llm
+        self.search = HybridSearch(store, llm)
         self.index = index
         self.upload_lock = threading.Lock()
         self.chunk_size = settings.chunk_size
@@ -143,8 +145,14 @@ class BookService:
     def retrieve(self, state: QueryState) -> dict:
         self.store.validate_book(state["book_id"], self.settings.embedding_model)
         vector = self.embed_question(state["question"])
-        documents = self.store.search(state["book_id"], vector, self.settings.retrieval_k)
-        return {"documents": documents}
+        candidates = self.search.candidates(
+            state["book_id"], state["question"], vector, self.settings.retrieval_candidates
+        )
+        return {
+            "documents": self.search.rerank(
+                state["question"], candidates, self.settings.retrieval_k
+            )
+        }
 
     def generate(self, state: QueryState) -> dict:
         if not state["documents"]:
