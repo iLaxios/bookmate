@@ -101,7 +101,9 @@ building the index and keeps them in memory; it is intended for small/local use.
 The reranker sends up to `RETRIEVAL_CANDIDATES` passages and the question to the
 configured chat model in an additional request. This increases latency, cost,
 and text sent to the model provider. If the provider fails or returns an
-invalid ranking, the API reports an error instead of silently skipping reranking.
+invalid ranking, the app retries once with corrective feedback and then reports
+an error instead of silently skipping reranking. The reranker requests only
+the top `RETRIEVAL_K` distinct passage IDs; a complete ranking is also accepted.
 If there are no more candidates than `RETRIEVAL_K`, reranking is unnecessary
 and no additional model call is made.
 

@@ -25,7 +25,7 @@ from streamlit.testing.v1 import AppTest
 from bookmate.api import app
 from bookmate.book_index import BookIndex, IndexedBook
 from bookmate.config import Settings
-from bookmate.errors import BookNotFound
+from bookmate.errors import BookNotFound, ModelProviderError, RerankingError
 from bookmate.factory import create_service
 from bookmate.providers import create_model_providers
 from bookmate.rag import BookService
@@ -376,7 +376,14 @@ def test_hybrid_search_finds_keyword_missed_by_vector_and_reranks(service, monke
 
 @pytest.mark.parametrize(
     "answer",
-    ["not json", "{}", '{"ranking":[1]}', '{"ranking":[1,1]}', '{"ranking":[true,2]}'],
+    [
+        "not json",
+        "{}",
+        '{"ranking":[]}',
+        '{"ranking":[1,1]}',
+        '{"ranking":[true,2]}',
+        '{"ranking":[1,3]}',
+    ],
 )
 def test_invalid_reranking_returns_explicit_error(api, service, answer):
     service.llm.responses = [answer]
@@ -395,6 +402,101 @@ def test_rerank_selects_best_candidate_and_cites_original_page(api, service):
         {"page": 2, "filename": "book.pdf", "text": "The ocean is salty."}
     ]
     assert response.json()["answer"].endswith("[Page 2]")
+
+
+def test_rerank_accepts_only_the_requested_top_ids(service):
+    from langchain_core.messages import AIMessage
+
+    documents = [
+        Document(id=str(i), page_content=f"Passage {i}", metadata={"page": i, "filename": "b.pdf"})
+        for i in range(1, 21)
+    ]
+
+    class TopOnlyChat:
+        def invoke(self, messages):
+            assert "the 4 most relevant distinct passage IDs" in messages[0].content
+            return AIMessage(content='{"ranking":[19,2,7,5]}')
+
+    service.search.llm = TopOnlyChat()
+    selected = service.search.rerank("Question?", documents, 4)
+    assert [doc.id for doc in selected] == ["19", "2", "7", "5"]
+
+
+def test_rerank_retries_invalid_output_with_specific_feedback(service, caplog):
+    from langchain_core.messages import AIMessage
+
+    documents = [
+        Document(id=str(i), page_content=f"Passage {i}", metadata={"page": i, "filename": "b.pdf"})
+        for i in range(1, 4)
+    ]
+    prompts = []
+
+    class RetryChat:
+        def invoke(self, messages):
+            prompts.append(messages[0].content)
+            if len(prompts) == 1:
+                return AIMessage(content='{"ranking":[1,1]}')
+            return AIMessage(content='{"ranking":[3,2]}')
+
+    service.search.llm = RetryChat()
+    selected = service.search.rerank("Question?", documents, 2)
+    assert [doc.id for doc in selected] == ["3", "2"]
+    assert len(prompts) == 2
+    assert "previous response was invalid" in prompts[1]
+    assert "distinct integer IDs between 1 and 3" in prompts[1]
+    assert "retrying once" in caplog.text
+
+
+def test_query_succeeds_after_reranking_retry(api, service, caplog):
+    book = upload(api, pdf_bytes("Apples grow in orchards.", "The ocean is salty.")).json()
+    service.llm.responses = [
+        '{"ranking":[1,1]}',
+        '{"ranking":[1]}',
+        "Apples grow in orchards. [Page 1]",
+    ]
+    response = api.post("/query", json={"book_id": book["book_id"], "question": "Apples?"})
+    assert response.status_code == 200
+    assert response.json()["answer"] == "Apples grow in orchards. [Page 1]"
+    assert response.json()["sources"][0]["page"] == 1
+    assert "retrying once" in caplog.text
+
+
+def test_rerank_rejects_too_few_ids_after_one_retry(service):
+    from langchain_core.messages import AIMessage
+
+    documents = [
+        Document(id=str(i), page_content=f"Passage {i}", metadata={"page": i, "filename": "b.pdf"})
+        for i in range(1, 6)
+    ]
+    calls = []
+
+    class IncompleteChat:
+        def invoke(self, messages):
+            calls.append(messages)
+            return AIMessage(content='{"ranking":[1,2,3]}')
+
+    service.search.llm = IncompleteChat()
+    with pytest.raises(RerankingError, match="after a retry"):
+        service.search.rerank("Question?", documents, 4)
+    assert len(calls) == 2
+
+
+def test_reranking_provider_error_is_not_silently_retried(service):
+    documents = [
+        Document(id=str(i), page_content=f"Passage {i}", metadata={"page": i, "filename": "b.pdf"})
+        for i in range(1, 3)
+    ]
+    calls = []
+
+    class UnavailableChat:
+        def invoke(self, messages):
+            calls.append(messages)
+            raise ModelProviderError("Provider unavailable")
+
+    service.search.llm = UnavailableChat()
+    with pytest.raises(ModelProviderError, match="Provider unavailable"):
+        service.search.rerank("Question?", documents, 1)
+    assert len(calls) == 1
 
 
 def test_keyword_index_loads_all_pages_of_existing_collection(service):
