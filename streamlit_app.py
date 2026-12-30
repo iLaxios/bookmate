@@ -1,0 +1,84 @@
+import httpx
+import streamlit as st
+
+from bookmate.config import get_settings
+
+st.set_page_config(page_title="Bookmate", page_icon=":books:")
+st.title("Bookmate")
+st.caption("Upload a PDF and ask questions about its contents.")
+settings = get_settings()
+base_url = settings.api_base_url.rstrip("/")
+
+
+def api_request(path: str, **kwargs) -> dict | None:
+    try:
+        response = httpx.post(f"{base_url}{path}", timeout=180, **kwargs)
+        response.raise_for_status()
+        return response.json()
+    except httpx.HTTPStatusError as exc:
+        try:
+            detail = exc.response.json().get("detail", exc.response.text)
+        except ValueError:
+            detail = exc.response.text
+        st.error(f"API error ({exc.response.status_code}): {detail}")
+    except httpx.RequestError as exc:
+        st.error(f"Could not reach the API: {exc}")
+    return None
+
+
+with st.sidebar:
+    st.header("Your book")
+    uploaded = st.file_uploader("Upload a text-based PDF", type=["pdf"])
+    if st.button("Index book", disabled=uploaded is None) and uploaded is not None:
+        with st.spinner("Extracting text and indexing the book..."):
+            result = api_request(
+                "/books/upload",
+                files={"file": (uploaded.name, uploaded.getvalue(), "application/pdf")},
+            )
+        if result is not None:
+            st.session_state.book = result
+            st.session_state.messages = []
+            st.success(f"Indexed {result['page_count']} pages, {result['chunk_count']} chunks.")
+    if "book" in st.session_state:
+        st.write(st.session_state.book["filename"])
+        st.caption(f"Book ID: {st.session_state.book['book_id']}")
+    st.caption("PDFs up to 20 MiB by default. Scanned PDFs and OCR are not supported yet.")
+    st.caption("Questions are independent; follow-up memory is not included in this first version.")
+
+
+def show_sources(sources: list[dict]) -> None:
+    with st.expander("Retrieved passages"):
+        for source in sources:
+            st.markdown(f"**{source['filename']} - page {source['page']}**")
+            st.text(source["text"])
+
+
+for message in st.session_state.get("messages", []):
+    with st.chat_message(message["role"]):
+        st.markdown(message["content"])
+        if message.get("sources"):
+            show_sources(message["sources"])
+
+question = st.chat_input("Ask a question about your book", disabled="book" not in st.session_state)
+if question:
+    with st.chat_message("user"):
+        st.markdown(question)
+    with st.chat_message("assistant"):
+        with st.spinner("Searching the book..."):
+            result = api_request(
+                "/query",
+                json={"book_id": st.session_state.book["book_id"], "question": question},
+            )
+        if result is not None:
+            st.markdown(result["answer"])
+            show_sources(result["sources"])
+            st.session_state.messages.extend(
+                [
+                    {"role": "user", "content": question},
+                    {
+                        "role": "assistant",
+                        "content": result["answer"],
+                        "sources": result["sources"],
+                    },
+                ]
+            )

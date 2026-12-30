@@ -1,0 +1,132 @@
+# Bookmate - first increment
+
+A PDF book chatbot with provider-independent model and storage interfaces.
+The current integrations use an OpenAI-compatible model API, local Qdrant,
+PyMuPDF, and LangSmith. FastAPI serves the API, Streamlit provides the UI,
+and LangChain/LangGraph handle chunking and workflow orchestration.
+
+## Setup
+
+Use Python 3.11-3.14 and [uv](https://docs.astral.sh/uv/).
+
+```bash
+uv sync
+```
+
+Configure these environment variables yourself, either in your shell or a
+local `.env` in the project root (the application loads it automatically):
+
+| Variable | Purpose / default |
+| --- | --- |
+| `MODEL_API_KEY` | Required credential for the model endpoint |
+| `CHAT_MODEL` | `openai/gpt-4o-mini` |
+| `EMBEDDING_MODEL` | `openai/text-embedding-3-small` |
+| `MODEL_BASE_URL` | OpenAI-compatible endpoint; defaults to `https://openrouter.ai/api/v1` |
+| `TRACING_ENABLED` | Set `true` to enable tracing; defaults to `false` |
+| `TRACING_API_KEY` | Required when tracing is enabled |
+| `TRACING_PROJECT` | `bookmate` |
+| `VECTOR_STORE_PATH` | `./data/qdrant` |
+| `API_BASE_URL` | UI's backend URL, `http://127.0.0.1:8000` |
+
+Chat and embeddings use the configured endpoint, key, and model names. The
+defaults preserve the original OpenRouter setup. To use another
+OpenAI-compatible endpoint, change `MODEL_BASE_URL`, `MODEL_API_KEY`,
+`CHAT_MODEL`, and `EMBEDDING_MODEL`; it must support both chat completions
+and embeddings. Native non-compatible APIs require a new model adapter.
+Changing the embedding provider or model requires re-uploading existing books.
+
+Existing `OPENROUTER_API_KEY`, `OPENROUTER_BASE_URL`, `LANGSMITH_TRACING`,
+`LANGSMITH_API_KEY`, `LANGSMITH_PROJECT`, and `QDRANT_PATH` variables remain
+supported as compatibility aliases. When both names are supplied in the same
+configuration source, the generic name takes precedence. Normal environment
+variable precedence over `.env` values still applies.
+
+For tracing, configure `TRACING_ENABLED=true` and `TRACING_API_KEY`.
+The current tracing adapter uses LangSmith. Tracing hooks are included from the beginning:
+PDF extraction, ingestion, embeddings, LangGraph retrieval/generation, and chat calls.
+Traces contain book text, questions, and answers, so tracing defaults to off
+until you explicitly enable it. The configured model endpoint receives text
+used for embeddings and answers regardless of tracing. Do not
+upload confidential books without permission. The existing `apikey` file is
+not read or used. Keep credentials out of source control.
+
+In two terminals, from the project root:
+
+```bash
+uv run uvicorn bookmate.api:app --host 127.0.0.1 --port 8000
+```
+
+```bash
+uv run streamlit run streamlit_app.py --server.address 127.0.0.1
+```
+
+Open http://127.0.0.1:8501, upload a PDF, click **Index book**, and ask a
+question. API docs: http://127.0.0.1:8000/docs.
+
+## Workflow
+
+1. The PDF loader extracts text with original, one-based PDF page numbers.
+2. The text splitter splits each page into overlapping chunks.
+3. The embedding provider embeds chunks; the book store persists them per upload.
+4. The RAG workflow retrieves passages from only that book, then asks the chat model
+   to answer exclusively from them and cite `[Page N]`.
+5. The UI displays the answer and retrieved passages for inspection.
+
+Qdrant runs embedded, without Docker or a separate server. Run **one API
+process only**, with no multiple workers: the local storage path is
+exclusively locked. Books persist under `data/qdrant` across API restarts.
+Keep the returned book ID to query a persisted book via the API. The UI's
+selected book and messages are session-only.
+
+## Integration boundaries
+
+- `rag.py`: book-scoped RAG workflow; depends on `EmbeddingProvider`,
+  `ChatProvider`, and `BookStore`, not concrete model or database SDK clients.
+- `providers.py`: model contracts, current API-compatible adapters, and
+  translation of SDK errors into `ModelProviderError`.
+- `storage.py`: book-store contract and current Qdrant implementation.
+- `documents.py`: PDF extraction library integration.
+- `tracing.py`: tracing library integration behind the generic `trace` hook.
+- `factory.py`: composition root that selects and wires the integrations.
+- `api.py` and `streamlit_app.py`: HTTP and UI layers without model-provider
+  or database SDK imports.
+
+Libraries remain explicit inside their integration modules; generic naming
+does not imply that every database, tracing backend, or model API is already
+implemented. Swapping the store or a native model API requires an adapter
+implementing the appropriate contract and wiring it in the factory.
+
+## API
+
+```bash
+curl -F 'file=@/path/to/book.pdf' http://127.0.0.1:8000/books/upload
+curl -H 'Content-Type: application/json' \
+  -d '{"book_id":"UUID_FROM_UPLOAD","question":"What is the main idea?"}' \
+  http://127.0.0.1:8000/query
+```
+
+Upload returns `book_id`, `filename`, `page_count`, and `chunk_count`.
+Query returns `book_id`, `answer`, and `sources` (page, filename, text).
+Sources are **retrieved passages**, not a guarantee that every passage
+supports every generated claim. The prompt asks the model to abstain when
+the context lacks the answer; groundedness is not mechanically verified.
+
+## Tests
+
+```bash
+uv sync --group dev
+uv run pytest
+uv run ruff check .
+```
+
+Tests use generated PDFs, deterministic local embeddings, a fake chat model,
+and real local Qdrant. They require no real API keys and send no external requests.
+
+## Deliberate limits
+
+- Text-based PDF only, up to 20 MiB by default (`MAX_UPLOAD_BYTES`).
+- No OCR, conversation memory, streaming, reranking, authentication, or deletion UI yet.
+- Each question is independent, even though the UI displays previous messages.
+- Small/local prototype: extraction, embeddings, and indexing are synchronous
+  and held in memory. No background job queue or production upload hardening.
+- Local use only; do not expose the unauthenticated API publicly.

@@ -1,0 +1,100 @@
+import logging
+from contextlib import asynccontextmanager
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from pydantic import BaseModel, Field
+
+from bookmate.config import get_settings
+from bookmate.errors import (
+    BookNotFound,
+    EmbeddingModelMismatch,
+    InvalidBook,
+    ModelProviderError,
+)
+from bookmate.factory import create_service
+from bookmate.rag import BookService
+
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    service = create_service(get_settings())
+    app.state.service = service
+    try:
+        yield
+    finally:
+        service.store.close()
+
+
+app = FastAPI(title="Bookmate", version="0.1.0", lifespan=lifespan)
+
+
+def get_service(request: Request) -> BookService:
+    return request.app.state.service
+
+
+Service = Annotated[BookService, Depends(get_service)]
+
+
+class UploadResponse(BaseModel):
+    book_id: UUID
+    filename: str
+    page_count: int
+    chunk_count: int
+
+
+class QueryRequest(BaseModel):
+    book_id: UUID
+    question: str = Field(min_length=1, max_length=4000, pattern=r"\S")
+
+
+class Source(BaseModel):
+    page: int
+    filename: str
+    text: str
+
+
+class QueryResponse(BaseModel):
+    book_id: UUID
+    answer: str
+    sources: list[Source]
+
+
+@app.get("/health")
+def health() -> dict:
+    return {"status": "ok"}
+
+
+@app.post("/books/upload", response_model=UploadResponse, status_code=201)
+def upload_book(service: Service, file: Annotated[UploadFile, File()]) -> dict:
+    filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    if not filename.lower().endswith(".pdf"):
+        raise HTTPException(400, "Only PDF uploads are supported.")
+    content = file.file.read(service.settings.max_upload_bytes + 1)
+    if len(content) > service.settings.max_upload_bytes:
+        raise HTTPException(413, "The PDF exceeds the configured upload limit.")
+    try:
+        return service.upload(content, filename)
+    except InvalidBook as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except ModelProviderError as exc:
+        logger.exception("Embedding provider request failed")
+        raise HTTPException(
+            502, "Embedding request failed. Check API credentials and model."
+        ) from exc
+
+
+@app.post("/query", response_model=QueryResponse)
+def query_book(body: QueryRequest, service: Service) -> dict:
+    try:
+        return service.query(str(body.book_id), body.question.strip())
+    except BookNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except EmbeddingModelMismatch as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ModelProviderError as exc:
+        logger.exception("Model provider request failed")
+        raise HTTPException(502, "Model request failed. Check API credentials and model.") from exc

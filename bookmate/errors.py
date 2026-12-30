@@ -1,0 +1,14 @@
+class InvalidBook(ValueError):
+    pass
+
+
+class BookNotFound(LookupError):
+    pass
+
+
+class EmbeddingModelMismatch(ValueError):
+    pass
+
+
+class ModelProviderError(RuntimeError):
+    pass

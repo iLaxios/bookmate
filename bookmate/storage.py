@@ -1,0 +1,103 @@
+from typing import Protocol
+from uuid import uuid4
+
+from langchain_core.documents import Document
+from qdrant_client import QdrantClient, models
+
+from bookmate.config import Settings
+from bookmate.errors import BookNotFound, EmbeddingModelMismatch
+
+
+class BookStore(Protocol):
+    def add(
+        self,
+        book_id: str,
+        chunks: list[Document],
+        vectors: list[list[float]],
+        embedding_model: str,
+    ) -> None: ...
+
+    def validate_book(self, book_id: str, embedding_model: str) -> None: ...
+
+    def search(self, book_id: str, vector: list[float], limit: int) -> list[Document]: ...
+
+    def close(self) -> None: ...
+
+
+class QdrantBookStore:
+    def __init__(self, client: QdrantClient) -> None:
+        self.client = client
+
+    @staticmethod
+    def collection_name(book_id: str) -> str:
+        return f"book_{book_id}"
+
+    def add(
+        self,
+        book_id: str,
+        chunks: list[Document],
+        vectors: list[list[float]],
+        embedding_model: str,
+    ) -> None:
+        collection = self.collection_name(book_id)
+        self.client.create_collection(
+            collection_name=collection,
+            vectors_config=models.VectorParams(
+                size=len(vectors[0]), distance=models.Distance.COSINE
+            ),
+        )
+        try:
+            for start in range(0, len(chunks), 64):
+                self.client.upsert(
+                    collection_name=collection,
+                    wait=True,
+                    points=[
+                        models.PointStruct(
+                            id=str(uuid4()),
+                            vector=vectors[index],
+                            payload={
+                                "text": chunks[index].page_content,
+                                **chunks[index].metadata,
+                                "embedding_model": embedding_model,
+                            },
+                        )
+                        for index in range(start, min(start + 64, len(chunks)))
+                    ],
+                )
+        except Exception:
+            self.client.delete_collection(collection)
+            raise
+
+    def validate_book(self, book_id: str, embedding_model: str) -> None:
+        collection = self.collection_name(book_id)
+        if not self.client.collection_exists(collection):
+            raise BookNotFound("Book not found. Upload a PDF first.")
+        points, _ = self.client.scroll(collection, limit=1, with_payload=True, with_vectors=False)
+        if points and (points[0].payload or {}).get("embedding_model") != embedding_model:
+            raise EmbeddingModelMismatch("The embedding model changed. Re-upload this book.")
+
+    def search(self, book_id: str, vector: list[float], limit: int) -> list[Document]:
+        results = self.client.query_points(
+            collection_name=self.collection_name(book_id),
+            query=vector,
+            limit=limit,
+            with_payload=True,
+        )
+        documents = []
+        for point in results.points:
+            payload = point.payload or {}
+            documents.append(
+                Document(
+                    page_content=payload["text"],
+                    metadata={"page": payload["page"], "filename": payload["filename"]},
+                )
+            )
+        return documents
+
+    def close(self) -> None:
+        self.client.close()
+
+
+def create_book_store(settings: Settings) -> BookStore:
+    settings.vector_store_path.mkdir(parents=True, exist_ok=True)
+    return QdrantBookStore(QdrantClient(path=str(settings.vector_store_path)))

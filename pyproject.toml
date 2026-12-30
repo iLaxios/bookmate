@@ -1,0 +1,31 @@
+[project]
+name = "bookmate"
+version = "0.1.0"
+description = "A small, book-scoped RAG chatbot"
+requires-python = ">=3.11,<3.15"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.34,<1",
+    "python-multipart>=0.0.20,<1",
+    "streamlit>=1.42,<2",
+    "pymupdf>=1.25,<2",
+    "langchain>=1,<2",
+    "langchain-openai>=1,<2",
+    "langchain-text-splitters>=1,<2",
+    "langgraph>=1,<2",
+    "langsmith>=0.4,<1",
+    "qdrant-client>=1.15,<2",
+    "pydantic-settings>=2.8,<3",
+    "httpx>=0.28,<1",
+]
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "ruff>=0.11,<1"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
