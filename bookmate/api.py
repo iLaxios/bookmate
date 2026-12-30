@@ -13,6 +13,7 @@ from bookmate.errors import (
     EmbeddingModelMismatch,
     InvalidBook,
     ModelProviderError,
+    QueryExpansionError,
     RerankingError,
 )
 from bookmate.factory import create_service
@@ -104,6 +105,9 @@ def query_book(body: QueryRequest, service: Service) -> dict:
     except ModelProviderError as exc:
         logger.exception("Model provider request failed")
         raise HTTPException(502, "Model request failed. Check API credentials and model.") from exc
+    except QueryExpansionError as exc:
+        logger.exception("Query expansion failed")
+        raise HTTPException(502, str(exc)) from exc
     except RerankingError as exc:
         logger.exception("Passage reranking failed")
         raise HTTPException(502, str(exc)) from exc

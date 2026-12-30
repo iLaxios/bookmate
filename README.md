@@ -84,11 +84,15 @@ question. API docs: http://127.0.0.1:8000/docs.
 1. The PDF loader extracts text with original, one-based PDF page numbers.
 2. The text splitter splits each page into overlapping chunks.
 3. The embedding provider embeds chunks; the book store persists them per upload.
-4. The RAG workflow combines semantic search with BM25 keyword search over
-   the selected book, fuses the rankings, and uses the chat model to rerank
-   candidates when there are more than `RETRIEVAL_K` passages.
-5. The chat model answers exclusively from the selected passages and cites `[Page N]`.
-6. The UI displays the answer and retrieved passages for inspection.
+4. The chat model generates three complementary search queries: a paraphrase,
+   keywords or synonyms, and a related event or context.
+5. The original question and each alternative are embedded and searched using
+   both semantic similarity and BM25 keyword matching in the selected book.
+   The four rankings are fused and deduplicated by chunk ID.
+6. The chat model reranks the combined candidates against the original question
+   when there are more than `RETRIEVAL_K` passages.
+7. The chat model answers exclusively from the selected passages, citing
+   `[Page N]`; the UI displays the answer and retrieved passages.
 
 Keyword indexes are built in memory from the stored chunks on first search
 and cached for up to four books. Existing collections do not need re-uploading
@@ -100,6 +104,15 @@ and text sent to the model provider. If the provider fails or returns an
 invalid ranking, the API reports an error instead of silently skipping reranking.
 If there are no more candidates than `RETRIEVAL_K`, reranking is unnecessary
 and no additional model call is made.
+
+Query expansion makes one additional chat request containing the question and
+three additional embedding requests per question. Generated alternatives are
+search terms, not evidence: the model is instructed not to guess answers or add
+facts, and the final answer still uses the original question and book passages.
+Expansion can nevertheless introduce misleading terms or miss relevant text.
+Invalid expansion responses and provider errors are reported rather than
+silently falling back. LangSmith traces show the generated queries, each hybrid
+search, and the fused candidates when tracing is enabled.
 
 Qdrant runs embedded, without Docker or a separate server. Run **one API
 process only**, with no multiple workers: the local storage path is

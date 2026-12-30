@@ -144,10 +144,16 @@ class BookService:
     @trace(name="retrieve_book_passages", run_type="retriever")
     def retrieve(self, state: QueryState) -> dict:
         self.store.validate_book(state["book_id"], self.settings.embedding_model)
-        vector = self.embed_question(state["question"])
-        candidates = self.search.candidates(
-            state["book_id"], state["question"], vector, self.settings.retrieval_candidates
-        )
+        queries = self.search.expand_query(state["question"])
+        rankings = []
+        for query in queries:
+            vector = self.embed_question(query)
+            rankings.append(
+                self.search.candidates(
+                    state["book_id"], query, vector, self.settings.retrieval_candidates
+                )
+            )
+        candidates = self.search.fuse_candidates(rankings, self.settings.retrieval_candidates)
         return {
             "documents": self.search.rerank(
                 state["question"], candidates, self.settings.retrieval_k

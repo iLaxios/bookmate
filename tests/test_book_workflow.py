@@ -65,7 +65,18 @@ def no_tracing(monkeypatch):
 
 
 @pytest.fixture
-def service(tmp_path):
+def service(tmp_path, monkeypatch):
+    original_call = FakeListChatModel._call
+
+    def fake_call(self, messages, stop=None, run_manager=None, **kwargs):
+        if messages[0].content.startswith("Generate exactly three"):
+            question = json.loads(messages[1].content)["question"]
+            return json.dumps(
+                {"queries": [f"{question} alternative {number}" for number in range(1, 4)]}
+            )
+        return original_call(self, messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    monkeypatch.setattr(FakeListChatModel, "_call", fake_call)
     settings = Settings(_env_file=None, vector_store_path=tmp_path / "qdrant", retrieval_k=1)
     client = QdrantClient(path=str(settings.vector_store_path))
     instance = BookService(
@@ -120,7 +131,8 @@ def test_upload_query_page_references_and_book_isolation(api, service):
     assert result["sources"] == [
         {"page": 2, "filename": "book.pdf", "text": "Apples grow in orchards."}
     ]
-    assert "Rank the supplied passages" in prompts[0].content
+    assert "Generate exactly three" in prompts[0].content
+    assert "Rank the supplied passages" in prompts[-4].content
     assert "ONLY the supplied book passages" in prompts[-2].content
     assert "Apples grow in orchards." in prompts[-1].content
     assert "purple" not in prompts[-1].content
@@ -325,7 +337,7 @@ def test_missing_collection_is_not_reported_as_successful_duplicate(api, service
     assert "collection is missing" in response.json()["detail"]
 
 
-def test_hybrid_search_finds_keyword_missed_by_vector_and_reranks(service):
+def test_hybrid_search_finds_keyword_missed_by_vector_and_reranks(service, monkeypatch):
     from langchain_core.messages import AIMessage
 
     book_id = str(uuid4())
@@ -347,10 +359,13 @@ def test_hybrid_search_finds_keyword_missed_by_vector_and_reranks(service):
         def invoke(self, messages):
             payload = json.loads(messages[1].content)
             captured.extend(payload["passages"])
-            ranked = sorted(payload["passages"], key=lambda passage: term not in passage["text"])
+            ranked = sorted(
+                payload["passages"], key=lambda passage: passage["text"] != target.page_content
+            )
             return AIMessage(content=json.dumps({"ranking": [item["id"] for item in ranked]}))
 
     service.settings.retrieval_candidates = 4
+    monkeypatch.setattr(service.search, "expand_query", lambda question: [question])
     service.search.llm = KeywordReranker()
     result = service.query(book_id, term)
     assert len(captured) == 4
@@ -397,7 +412,7 @@ def test_keyword_index_loads_all_pages_of_existing_collection(service):
     assert any("unique299" in doc.page_content for doc in hits)
 
 
-def test_rerank_limits_candidates_to_twenty_and_context_to_four(service):
+def test_rerank_limits_candidates_to_twenty_and_context_to_four(service, monkeypatch):
     from langchain_core.messages import AIMessage
 
     book_id = str(uuid4())
@@ -418,12 +433,114 @@ def test_rerank_limits_candidates_to_twenty_and_context_to_four(service):
             captured.extend(payload["passages"])
             return AIMessage(content=json.dumps({"ranking": list(range(20, 0, -1))}))
 
+    monkeypatch.setattr(service.search, "expand_query", lambda question: [question])
     service.search.llm = RankingChat()
     result = service.query(book_id, "example")
     assert len(captured) == 20
     assert len(result["sources"]) == 4
     assert [source["page"] for source in result["sources"]] == [
         item["page"] for item in reversed(captured[-4:])
+    ]
+
+
+def test_query_expansion_finds_passage_missed_by_original_search(service, monkeypatch):
+    from langchain_core.messages import AIMessage
+
+    book_id = str(uuid4())
+    question = "How old is Mara?"
+    chunks = [
+        Document(
+            page_content=f"Mara story unique_{i}.",
+            metadata={"page": i + 1, "filename": "book.pdf"},
+        )
+        for i in range(40)
+    ]
+    service.store.add(book_id, chunks, [[1.0, 0.0, 0.1]] * 40, service.settings.embedding_model)
+    vector = service.embeddings.embed_query(question)
+    initial = service.search.candidates(book_id, question, vector, 20)
+    initial_ids = {document.id for document in initial}
+    target = next(doc for doc in service.store.all_chunks(book_id) if doc.id not in initial_ids)
+    term = target.page_content.split()[-1].rstrip(".")
+    alternatives = [f"{term} birthday", f"{term} years", f"{term} age"]
+    searches = []
+    model_questions = []
+    original_search = service.search.candidates
+
+    def record_search(current_book_id, query, query_vector, limit):
+        searches.append((current_book_id, query))
+        return original_search(current_book_id, query, query_vector, limit)
+
+    class ExpansionAndRankingChat:
+        def invoke(self, messages):
+            payload = json.loads(messages[1].content)
+            model_questions.append(payload["question"])
+            if "passages" not in payload:
+                assert "related event or context" in messages[0].content
+                return AIMessage(content=json.dumps({"queries": alternatives}))
+            ranked = sorted(
+                payload["passages"], key=lambda passage: passage["text"] != target.page_content
+            )
+            return AIMessage(content=json.dumps({"ranking": [item["id"] for item in ranked]}))
+
+    monkeypatch.setattr(service.search, "candidates", record_search)
+    service.search.llm = ExpansionAndRankingChat()
+    result = service.query(book_id, question)
+    assert searches == [(book_id, query) for query in [question, *alternatives]]
+    assert model_questions == [question, question]
+    assert result["sources"] == [
+        {"page": target.metadata["page"], "filename": "book.pdf", "text": target.page_content}
+    ]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "not json",
+        "{}",
+        '{"queries":["only one"]}',
+        '{"queries":["one","one","three"]}',
+        '{"queries":["APPLES?","two","three"]}',
+        '{"queries":["one","two",null]}',
+        '{"queries":["one","two","   "]}',
+        json.dumps({"queries": ["one", "two", "x" * 4001]}),
+    ],
+)
+def test_invalid_query_expansion_returns_explicit_error(api, service, monkeypatch, answer):
+    from langchain_core.messages import AIMessage
+
+    class InvalidExpansion:
+        def invoke(self, messages):
+            return AIMessage(content=answer)
+
+    book = upload(api, pdf_bytes("Apples grow in orchards.")).json()
+    service.search.llm = InvalidExpansion()
+    embed = MagicMock()
+    monkeypatch.setattr(service, "embed_question", embed)
+    response = api.post("/query", json={"book_id": book["book_id"], "question": "Apples?"})
+    assert response.status_code == 502
+    assert "invalid search alternatives" in response.json()["detail"]
+    embed.assert_not_called()
+
+
+def test_valid_query_expansion_preserves_original_and_normalizes_whitespace(service):
+    from langchain_core.messages import AIMessage
+
+    class Expansion:
+        def invoke(self, messages):
+            assert json.loads(messages[1].content)["question"] == "Where are apples?"
+            assert "without guessing" in messages[0].content
+            return AIMessage(
+                content=json.dumps(
+                    {"queries": ["  apple   orchard ", "apple location", "fruit farms"]}
+                )
+            )
+
+    service.search.llm = Expansion()
+    assert service.search.expand_query("Where are apples?") == [
+        "Where are apples?",
+        "apple orchard",
+        "apple location",
+        "fruit farms",
     ]
 
 
@@ -453,11 +570,19 @@ def test_generic_model_endpoint_and_provider_errors(tmp_path, monkeypatch, base_
             )
         assert request.url.path.endswith("/chat/completions")
         assert body["model"] == "chat-test"
+        is_expansion = "Generate exactly three" in body["messages"][0]["content"]
         is_rerank = "Rank the supplied passages" in body["messages"][0]["content"]
         if is_rerank:
             ranking_input = json.loads(body["messages"][1]["content"])
             assert len(ranking_input["passages"]) == 2
-        message = '{"ranking":[1,2]}' if is_rerank else "An orchard. [Page 1]"
+        if is_expansion:
+            message = json.dumps(
+                {"queries": ["find the place", "identify the location", "where is it"]}
+            )
+        elif is_rerank:
+            message = '{"ranking":[1,2]}'
+        else:
+            message = "An orchard. [Page 1]"
         return httpx.Response(
             200,
             json={
@@ -507,6 +632,10 @@ def test_generic_model_endpoint_and_provider_errors(tmp_path, monkeypatch, base_
                 assert result.json()["answer"] == "An orchard. [Page 1]"
                 path_prefix = httpx.URL(base_url).path
                 assert [path for path, _ in requests] == [
+                    f"{path_prefix}/embeddings",
+                    f"{path_prefix}/chat/completions",
+                    f"{path_prefix}/embeddings",
+                    f"{path_prefix}/embeddings",
                     f"{path_prefix}/embeddings",
                     f"{path_prefix}/embeddings",
                     f"{path_prefix}/chat/completions",
@@ -606,6 +735,12 @@ def test_rag_accepts_alternative_store_and_models(tmp_path):
         def invoke(self, messages):
             from langchain_core.messages import AIMessage
 
+            if "Generate exactly three" in messages[0].content:
+                return AIMessage(
+                    content=json.dumps(
+                        {"queries": ["apple orchards", "where are apples", "apple location"]}
+                    )
+                )
             assert "Apples grow in orchards." in messages[1].content
             return AIMessage(content="An orchard. [Page 1]")
 
@@ -705,7 +840,9 @@ def test_langsmith_records_ingestion_and_query_without_network(service, monkeypa
         "retrieve",
         "generate",
         "retrieve_book_passages",
+        "expand_query",
         "hybrid_search",
+        "fuse_expanded_candidates",
         "rerank_passages",
         "embed_question",
     } <= names

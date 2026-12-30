@@ -20,3 +20,7 @@ class BookIndexError(RuntimeError):
 
 class RerankingError(RuntimeError):
     pass
+
+
+class QueryExpansionError(RuntimeError):
+    pass
