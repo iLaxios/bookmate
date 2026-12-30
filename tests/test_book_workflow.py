@@ -17,6 +17,8 @@ from langchain_core.tracers.langchain import wait_for_all_tracers
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langsmith import Client as LangSmithClient
 from langsmith import tracing_context
+from langsmith import utils as langsmith_utils
+from langsmith.address import resolve_destination
 from qdrant_client import QdrantClient
 from streamlit.testing.v1 import AppTest
 
@@ -516,6 +518,52 @@ def test_tracing_configuration_requires_key(monkeypatch):
     assert os.environ["LANGSMITH_TRACING"] == "true"
     assert os.environ["LANGSMITH_PROJECT"] == "bookmate"
     monkeypatch.setenv("LANGSMITH_API_KEY", "")
+
+
+def test_tracing_settings_from_config_file_reach_sdk(tmp_path, monkeypatch):
+    variables = (
+        "TRACING_ENABLED",
+        "TRACING_API_KEY",
+        "TRACING_ENDPOINT",
+        "TRACING_AGENT_ID",
+        "TRACING_AGENT_ENVIRONMENT",
+        "LANGSMITH_TRACING",
+        "LANGSMITH_API_KEY",
+        "LANGSMITH_ENDPOINT",
+        "LANGSMITH_AGENT_ID",
+        "LANGSMITH_AGENT_ENVIRONMENT",
+        "LANGSMITH_PROJECT",
+        "LANGCHAIN_PROJECT",
+    )
+    for variable in variables:
+        monkeypatch.setenv(variable, "")
+        monkeypatch.delenv(variable, raising=False)
+    config = tmp_path / "settings.test"
+    config.write_text(
+        "LANGSMITH_TRACING=true\n"
+        "LANGSMITH_API_KEY=offline-test\n"
+        "LANGSMITH_ENDPOINT=https://aws.api.smith.langchain.com\n"
+        "LANGSMITH_AGENT_ID=bookmate\n"
+        "LANGSMITH_AGENT_ENVIRONMENT=local\n"
+    )
+    settings = Settings(_env_file=config)
+    configure_tracing(settings)
+    client = LangSmithClient(auto_batch_tracing=False)
+    try:
+        assert client.api_url == "https://aws.api.smith.langchain.com"
+        project, address = resolve_destination()
+        assert project is None
+        assert address == {"kind": "AGENT", "id": "bookmate", "environment": "LOCAL"}
+    finally:
+        client.close()
+        monkeypatch.undo()
+        langsmith_utils.get_env_var.cache_clear()
+        langsmith_utils.get_tracer_project.cache_clear()
+
+
+def test_tracing_agent_requires_both_address_fields():
+    with pytest.raises(ValueError, match="Both TRACING_AGENT_ID and TRACING_AGENT_ENVIRONMENT"):
+        Settings(_env_file=None, tracing_agent_id="bookmate", tracing_agent_environment=None)
 
 
 def test_langsmith_records_ingestion_and_query_without_network(service, monkeypatch):

@@ -25,6 +25,9 @@ local `.env` in the project root (the application loads it automatically):
 | `TRACING_ENABLED` | Set `true` to enable tracing; defaults to `false` |
 | `TRACING_API_KEY` | Required when tracing is enabled |
 | `TRACING_PROJECT` | `bookmate` |
+| `TRACING_ENDPOINT` | Optional LangSmith API URL for your workspace's region |
+| `TRACING_AGENT_ID` | Optional LangSmith agent ID; requires `TRACING_AGENT_ENVIRONMENT` |
+| `TRACING_AGENT_ENVIRONMENT` | Optional LangSmith agent environment; requires `TRACING_AGENT_ID` |
 | `VECTOR_STORE_PATH` | `./data/qdrant` |
 | `API_BASE_URL` | UI's backend URL, `http://127.0.0.1:8000` |
 
@@ -36,7 +39,8 @@ and embeddings. Native non-compatible APIs require a new model adapter.
 Changing the embedding provider or model requires re-uploading existing books.
 
 Existing `OPENROUTER_API_KEY`, `OPENROUTER_BASE_URL`, `LANGSMITH_TRACING`,
-`LANGSMITH_API_KEY`, `LANGSMITH_PROJECT`, and `QDRANT_PATH` variables remain
+`LANGSMITH_API_KEY`, `LANGSMITH_PROJECT`, `LANGSMITH_ENDPOINT`,
+`LANGSMITH_AGENT_ID`, `LANGSMITH_AGENT_ENVIRONMENT`, and `QDRANT_PATH` variables remain
 supported as compatibility aliases. When both names are supplied in the same
 configuration source, the generic name takes precedence. Normal environment
 variable precedence over `.env` values still applies.
@@ -49,6 +53,16 @@ until you explicitly enable it. The configured model endpoint receives text
 used for embeddings and answers regardless of tracing. Do not
 upload confidential books without permission. The existing `apikey` file is
 not read or used. Keep credentials out of source control.
+
+If your LangSmith workspace specifies a regional API URL, set
+`TRACING_ENDPOINT` (or `LANGSMITH_ENDPOINT`) to that URL. For example, an AWS
+workspace may provide `https://aws.api.smith.langchain.com`. The API key must
+belong to the selected workspace/region. An HTTP 403 can also indicate a key,
+workspace, or permissions problem; changing the endpoint is not a guarantee.
+When both optional agent settings are supplied, traces use that agent address
+instead of `TRACING_PROJECT`; otherwise they use the configured project.
+Restart the API after changing `.env`. Tracing errors may be reported
+asynchronously even when the question request succeeds.
 
 In two terminals, from the project root:
 

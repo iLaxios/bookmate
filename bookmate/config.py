@@ -28,6 +28,16 @@ class Settings(BaseSettings):
     tracing_project: str = Field(
         default="bookmate", validation_alias=AliasChoices("TRACING_PROJECT", "LANGSMITH_PROJECT")
     )
+    tracing_endpoint: str | None = Field(
+        default=None, validation_alias=AliasChoices("TRACING_ENDPOINT", "LANGSMITH_ENDPOINT")
+    )
+    tracing_agent_id: str | None = Field(
+        default=None, validation_alias=AliasChoices("TRACING_AGENT_ID", "LANGSMITH_AGENT_ID")
+    )
+    tracing_agent_environment: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("TRACING_AGENT_ENVIRONMENT", "LANGSMITH_AGENT_ENVIRONMENT"),
+    )
     vector_store_path: Path = Field(
         default=Path("./data/qdrant"),
         validation_alias=AliasChoices("VECTOR_STORE_PATH", "QDRANT_PATH"),
@@ -42,6 +52,8 @@ class Settings(BaseSettings):
     def validate_chunking(self) -> "Settings":
         if self.chunk_overlap >= self.chunk_size:
             raise ValueError("CHUNK_OVERLAP must be smaller than CHUNK_SIZE")
+        if bool(self.tracing_agent_id) != bool(self.tracing_agent_environment):
+            raise ValueError("Both TRACING_AGENT_ID and TRACING_AGENT_ENVIRONMENT are required")
         return self
 
 
