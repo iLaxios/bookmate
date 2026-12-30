@@ -24,3 +24,7 @@ class RerankingError(RuntimeError):
 
 class QueryExpansionError(RuntimeError):
     pass
+
+
+class QueryRewriteError(RuntimeError):
+    pass

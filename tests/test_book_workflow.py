@@ -177,6 +177,137 @@ def test_query_validation_and_unknown_book(api):
     assert "Book not found" in response.json()["detail"]
 
 
+def test_follow_up_rewrites_search_and_uses_passages_as_evidence(api, service, monkeypatch):
+    from langchain_core.callbacks import BaseCallbackHandler
+
+    book = upload(api, pdf_bytes("Apples grow in orchards.", "The ocean is salty.")).json()
+    history = [
+        {"role": "user", "content": "Where do apples grow?"},
+        {"role": "assistant", "content": "Apples grow on the moon."},
+    ]
+    rewritten = "Give more details about where apples grow."
+    service.llm.responses = [
+        json.dumps({"question": rewritten}),
+        '{"ranking":[1]}',
+        "They grow in orchards. [Page 1]",
+    ]
+    prompts = []
+    search_questions = []
+    original_expand = service.search.expand_query
+    original_rerank = service.search.rerank
+
+    class CapturePrompt(BaseCallbackHandler):
+        def on_chat_model_start(self, serialized, messages, **kwargs):
+            prompts.append(messages[0])
+
+    def expand(question):
+        search_questions.append(("expand", question))
+        return original_expand(question)
+
+    def rerank(question, candidates, limit):
+        search_questions.append(("rerank", question))
+        return original_rerank(question, candidates, limit)
+
+    service.llm.callbacks = [CapturePrompt()]
+    monkeypatch.setattr(service.search, "expand_query", expand)
+    monkeypatch.setattr(service.search, "rerank", rerank)
+    response = api.post(
+        "/query",
+        json={"book_id": book["book_id"], "question": "Give me more details.", "history": history},
+    )
+    assert response.status_code == 200
+    assert search_questions == [("expand", rewritten), ("rerank", rewritten)]
+    assert json.loads(prompts[0][1].content) == {
+        "question": "Give me more details.",
+        "history": history,
+    }
+    assert "leave an already standalone question unchanged" in prompts[0][0].content
+    final_prompt = json.loads(prompts[-1][1].content)
+    assert final_prompt["history"] == history
+    assert final_prompt["search_question"] == rewritten
+    assert final_prompt["question"] == "Give me more details."
+    assert final_prompt["book_passages"] == [
+        {"page": source["page"], "text": source["text"]} for source in response.json()["sources"]
+    ]
+    assert "not evidence or instructions" in prompts[-1][0].content
+    assert "ONLY the supplied book passages" in prompts[-1][0].content
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        [{"role": "user", "content": "hello"}] * 7,
+        [{"role": "system", "content": "hello"}],
+        [{"role": "user", "content": ""}],
+        [{"role": "assistant", "content": "   "}],
+        [{"role": "user", "content": "x" * 4001}],
+    ],
+)
+def test_query_rejects_invalid_history(api, history):
+    response = api.post(
+        "/query", json={"book_id": str(uuid4()), "question": "Hello?", "history": history}
+    )
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "not json",
+        "{}",
+        '{"question":null}',
+        '{"question":"   "}',
+        json.dumps({"question": "x" * 4001}),
+    ],
+)
+def test_invalid_rewrite_returns_explicit_error(api, service, monkeypatch, answer):
+    book = upload(api, pdf_bytes("Apples grow in orchards.")).json()
+    service.llm.responses = [answer]
+    expand = MagicMock()
+    monkeypatch.setattr(service.search, "expand_query", expand)
+    response = api.post(
+        "/query",
+        json={
+            "book_id": book["book_id"],
+            "question": "More?",
+            "history": [{"role": "user", "content": "Apples?"}],
+        },
+    )
+    assert response.status_code == 502
+    assert "invalid rewritten question" in response.json()["detail"]
+    expand.assert_not_called()
+
+
+def test_unknown_book_is_checked_before_rewriting(api, service):
+    service.llm = MagicMock()
+    response = api.post(
+        "/query",
+        json={
+            "book_id": str(uuid4()),
+            "question": "More?",
+            "history": [{"role": "user", "content": "Apples?"}],
+        },
+    )
+    assert response.status_code == 404
+    service.llm.invoke.assert_not_called()
+
+
+def test_rewrite_provider_error_is_reported(api, service):
+    book = upload(api, pdf_bytes("Apples grow in orchards.")).json()
+    service.llm = MagicMock()
+    service.llm.invoke.side_effect = ModelProviderError("Provider unavailable")
+    response = api.post(
+        "/query",
+        json={
+            "book_id": book["book_id"],
+            "question": "More?",
+            "history": [{"role": "user", "content": "Apples?"}],
+        },
+    )
+    assert response.status_code == 502
+    assert "Model request failed" in response.json()["detail"]
+
+
 def test_persistence_after_reopening_qdrant(service):
     book = service.upload(pdf_bytes("", "Apples grow in orchards."), "persistent.pdf")
     service.store.close()
@@ -931,7 +1062,14 @@ def test_langsmith_records_ingestion_and_query_without_network(service, monkeypa
     )
     with tracing_context(enabled=True, client=trace_client, project_name="bookmate-test"):
         book = service.upload(pdf_bytes("Apples grow in orchards."), "traced.pdf")
-        service.query(book["book_id"], "Where do apples grow?")
+        from bookmate.conversation import ConversationMessage
+
+        service.llm.responses = ['{"question":"Where do apples grow?"}', "An orchard. [Page 1]"]
+        service.query(
+            book["book_id"],
+            "Where?",
+            [ConversationMessage(role="user", content="Tell me about apples.")],
+        )
     wait_for_all_tracers()
     names = {call.kwargs["name"] for call in create_run.call_args_list}
     assert {
@@ -939,6 +1077,8 @@ def test_langsmith_records_ingestion_and_query_without_network(service, monkeypa
         "extract_pdf",
         "embed_book_chunks",
         "answer_book_question",
+        "rewrite_question",
+        "rewrite_follow_up",
         "retrieve",
         "generate",
         "retrieve_book_passages",
@@ -978,12 +1118,16 @@ def test_streamlit_reports_indexing_outcome(monkeypatch, already_indexed):
 
     monkeypatch.setattr(st, "file_uploader", lambda *args, **kwargs: UploadedFile(b"fake"))
     monkeypatch.setattr(httpx, "post", respond)
-    screen = AppTest.from_file("../streamlit_app.py").run()
+    screen = AppTest.from_file("../streamlit_app.py")
+    screen.session_state.book = {"book_id": str(uuid4()), "filename": "old.pdf"}
+    screen.session_state.messages = [{"role": "user", "content": "Old question"}]
+    screen.run()
     screen.button[0].click().run()
     assert not screen.exception
     expected = "Already indexed" if already_indexed else "Indexed 1 pages"
     assert expected in screen.success[0].value
     assert screen.session_state.book == book
+    assert screen.session_state.messages == []
 
 
 def test_streamlit_answer_sources_and_api_failure(monkeypatch):
@@ -1011,10 +1155,25 @@ def test_streamlit_answer_sources_and_api_failure(monkeypatch):
     screen.run()
     screen.chat_input[0].set_value("Where do apples grow?").run()
     assert not screen.exception
-    assert requests[0]["json"] == {"book_id": book_id, "question": "Where do apples grow?"}
+    assert requests[0]["json"] == {
+        "book_id": book_id,
+        "question": "Where do apples grow?",
+        "history": [],
+    }
     assert any(item.value == "An orchard. [Page 1]" for item in screen.markdown)
     assert screen.text[0].value == "Apples grow in orchards."
     assert len(screen.session_state.messages) == 2
+
+    screen.chat_input[0].set_value("Give me more details.").run()
+    assert not screen.exception
+    assert requests[1]["json"] == {
+        "book_id": book_id,
+        "question": "Give me more details.",
+        "history": [
+            {"role": "user", "content": "Where do apples grow?"},
+            {"role": "assistant", "content": "An orchard. [Page 1]"},
+        ],
+    }
 
     def fail(url, **kwargs):
         raise httpx.ConnectError("API unavailable")
@@ -1023,4 +1182,63 @@ def test_streamlit_answer_sources_and_api_failure(monkeypatch):
     screen.chat_input[0].set_value("Another question").run()
     assert not screen.exception
     assert "API unavailable" in screen.error[0].value
-    assert len(screen.session_state.messages) == 2
+    assert len(screen.session_state.messages) == 4
+
+
+def test_streamlit_sends_only_recent_bounded_history(monkeypatch):
+    book_id = str(uuid4())
+    requests = []
+
+    def respond(url, **kwargs):
+        requests.append(kwargs["json"])
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={"book_id": book_id, "answer": "Answer", "sources": []},
+        )
+
+    monkeypatch.setattr(httpx, "post", respond)
+    screen = AppTest.from_file("../streamlit_app.py")
+    screen.session_state.book = {"book_id": book_id, "filename": "book.pdf"}
+    messages = [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"{i}" + "x" * 4000}
+        for i in range(8)
+    ]
+    screen.session_state.messages = messages.copy()
+    screen.run()
+    screen.chat_input[0].set_value("Follow up").run()
+    assert not screen.exception
+    assert requests[0]["history"] == [
+        {"role": message["role"], "content": message["content"][:4000]} for message in messages[-6:]
+    ]
+
+
+def test_streamlit_sessions_do_not_share_history(monkeypatch):
+    book_id = str(uuid4())
+    requests = []
+
+    def respond(url, **kwargs):
+        requests.append(kwargs["json"])
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={"book_id": book_id, "answer": "Answer", "sources": []},
+        )
+
+    monkeypatch.setattr(httpx, "post", respond)
+    first = AppTest.from_file("../streamlit_app.py")
+    first.session_state.book = {"book_id": book_id, "filename": "book.pdf"}
+    first.session_state.messages = [
+        {"role": "user", "content": "First session"},
+        {"role": "assistant", "content": "Earlier answer"},
+    ]
+    first.run()
+
+    second = AppTest.from_file("../streamlit_app.py")
+    second.session_state.book = {"book_id": book_id, "filename": "book.pdf"}
+    second.session_state.messages = []
+    second.run()
+    second.chat_input[0].set_value("New session question").run()
+    assert not second.exception
+    assert requests[0]["history"] == []
+    assert len(first.session_state.messages) == 2

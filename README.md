@@ -50,7 +50,7 @@ variable precedence over `.env` values still applies.
 For tracing, configure `TRACING_ENABLED=true` and `TRACING_API_KEY`.
 The current tracing adapter uses LangSmith. Tracing hooks are included from the beginning:
 PDF extraction, ingestion, embeddings, LangGraph retrieval/generation, and chat calls.
-Traces contain book text, questions, and answers, so tracing defaults to off
+Traces contain book text, questions, answers, and conversation history, so tracing defaults to off
 until you explicitly enable it. The configured model endpoint receives text
 used for embeddings and answers regardless of tracing. Do not
 upload confidential books without permission. The existing `apikey` file is
@@ -84,14 +84,17 @@ question. API docs: http://127.0.0.1:8000/docs.
 1. The PDF loader extracts text with original, one-based PDF page numbers.
 2. The text splitter splits each page into overlapping chunks.
 3. The embedding provider embeds chunks; the book store persists them per upload.
-4. The chat model generates three complementary search queries: a paraphrase,
+4. If conversation history is provided, the chat model rewrites the latest
+   question into a standalone search question. Without history, this step
+   does not call the model.
+5. The chat model generates three complementary search queries: a paraphrase,
    keywords or synonyms, and a related event or context.
-5. The original question and each alternative are embedded and searched using
+6. The standalone question (or original question without history) and each alternative are embedded and searched using
    both semantic similarity and BM25 keyword matching in the selected book.
    The four rankings are fused and deduplicated by chunk ID.
-6. The chat model reranks the combined candidates against the original question
+7. The chat model reranks the combined candidates against the standalone question
    when there are more than `RETRIEVAL_K` passages.
-7. The chat model answers exclusively from the selected passages, citing
+8. The chat model answers exclusively from the selected passages, citing
    `[Page N]`; the UI displays the answer and retrieved passages.
 
 Keyword indexes are built in memory from the stored chunks on first search
@@ -116,11 +119,25 @@ Invalid expansion responses and provider errors are reported rather than
 silently falling back. LangSmith traces show the generated queries, each hybrid
 search, and the fused candidates when tracing is enabled.
 
+For follow-ups, the model also receives the current question and up to six
+previous messages (three exchanges) to resolve references. Each message is
+limited to 4,000 characters; the UI truncates longer messages in the history
+it sends. The rewritten question is used for search, and the original question,
+rewrite, and history are provided as context for generating the answer. History
+and prior answers are not book evidence; the model is instructed to rely on
+the newly retrieved passages. Rewriting can still misunderstand the question,
+and grounding is not mechanically verified. Follow-ups require one additional
+chat request, increasing latency and cost. The model provider and, if enabled,
+LangSmith receive the conversation history.
+
 Qdrant runs embedded, without Docker or a separate server. Run **one API
 process only**, with no multiple workers: the local storage path is
 exclusively locked. Books persist under `data/qdrant` across API restarts.
 Keep the returned book ID to query a persisted book via the API. The UI's
-selected book and messages are session-only.
+selected book and messages are session-only. Indexing a book, including reusing
+an existing index, clears the UI conversation. The API does not remember
+history between requests; callers are responsible for keeping history tied to
+the correct book and session.
 
 ### Duplicate uploads
 
@@ -165,12 +182,18 @@ curl -F 'file=@/path/to/book.pdf' http://127.0.0.1:8000/books/upload
 curl -H 'Content-Type: application/json' \
   -d '{"book_id":"UUID_FROM_UPLOAD","question":"What is the main idea?"}' \
   http://127.0.0.1:8000/query
+curl -H 'Content-Type: application/json' \
+  -d '{"book_id":"UUID_FROM_UPLOAD","question":"Tell me more.","history":[{"role":"user","content":"What is the main idea?"},{"role":"assistant","content":"Previous answer."}]}' \
+  http://127.0.0.1:8000/query
 ```
 
 Upload returns `book_id`, `filename`, `page_count`, `chunk_count`, and
 `already_indexed` (true when an existing book was reused). Uploads return 201
 for both new and reused books for compatibility.
 Query returns `book_id`, `answer`, and `sources` (page, filename, text).
+The optional `history` array accepts up to six messages with `user` or
+`assistant` roles and nonblank `content` of at most 4,000 characters each.
+Omitting it keeps questions independent, as in previous versions.
 Sources are **retrieved passages**, not a guarantee that every passage
 supports every generated claim. The prompt asks the model to abstain when
 the context lacks the answer; groundedness is not mechanically verified.
@@ -189,8 +212,7 @@ and real local Qdrant. They require no real API keys and send no external reques
 ## Deliberate limits
 
 - Text-based PDF only, up to 20 MiB by default (`MAX_UPLOAD_BYTES`).
-- No OCR, conversation memory, streaming, authentication, or deletion UI yet.
-- Each question is independent, even though the UI displays previous messages.
+- No OCR, persistent conversation memory, streaming, authentication, or deletion UI yet.
 - Small/local prototype: extraction, embeddings, and indexing are synchronous
   and held in memory. No background job queue or production upload hardening.
 - Local use only; do not expose the unauthenticated API publicly.

@@ -2,6 +2,7 @@ import httpx
 import streamlit as st
 
 from bookmate.config import get_settings
+from bookmate.conversation import MAX_HISTORY_MESSAGES, MAX_MESSAGE_LENGTH
 
 st.set_page_config(page_title="Bookmate", page_icon=":books:")
 st.title("Bookmate")
@@ -46,7 +47,7 @@ with st.sidebar:
         st.write(st.session_state.book["filename"])
         st.caption(f"Book ID: {st.session_state.book['book_id']}")
     st.caption("PDFs up to 20 MiB by default. Scanned PDFs and OCR are not supported yet.")
-    st.caption("Questions are independent; follow-up memory is not included in this first version.")
+    st.caption("Follow-ups use the last three exchanges from this session.")
 
 
 def show_sources(sources: list[dict]) -> None:
@@ -68,9 +69,20 @@ if question:
         st.markdown(question)
     with st.chat_message("assistant"):
         with st.spinner("Searching the book..."):
+            history = [
+                {
+                    "role": message["role"],
+                    "content": message["content"].strip()[:MAX_MESSAGE_LENGTH],
+                }
+                for message in st.session_state.messages[-MAX_HISTORY_MESSAGES:]
+            ]
             result = api_request(
                 "/query",
-                json={"book_id": st.session_state.book["book_id"], "question": question},
+                json={
+                    "book_id": st.session_state.book["book_id"],
+                    "question": question,
+                    "history": history,
+                },
             )
         if result is not None:
             st.markdown(result["answer"])

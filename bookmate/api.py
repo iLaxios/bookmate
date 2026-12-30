@@ -7,6 +7,7 @@ from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
 from bookmate.config import get_settings
+from bookmate.conversation import MAX_HISTORY_MESSAGES, ConversationMessage
 from bookmate.errors import (
     BookIndexError,
     BookNotFound,
@@ -14,6 +15,7 @@ from bookmate.errors import (
     InvalidBook,
     ModelProviderError,
     QueryExpansionError,
+    QueryRewriteError,
     RerankingError,
 )
 from bookmate.factory import create_service
@@ -53,6 +55,9 @@ class UploadResponse(BaseModel):
 class QueryRequest(BaseModel):
     book_id: UUID
     question: str = Field(min_length=1, max_length=4000, pattern=r"\S")
+    history: list[ConversationMessage] = Field(
+        default_factory=list, max_length=MAX_HISTORY_MESSAGES
+    )
 
 
 class Source(BaseModel):
@@ -97,7 +102,7 @@ def upload_book(service: Service, file: Annotated[UploadFile, File()]) -> dict:
 @app.post("/query", response_model=QueryResponse)
 def query_book(body: QueryRequest, service: Service) -> dict:
     try:
-        return service.query(str(body.book_id), body.question.strip())
+        return service.query(str(body.book_id), body.question.strip(), body.history)
     except BookNotFound as exc:
         raise HTTPException(404, str(exc)) from exc
     except EmbeddingModelMismatch as exc:
@@ -107,6 +112,9 @@ def query_book(body: QueryRequest, service: Service) -> dict:
         raise HTTPException(502, "Model request failed. Check API credentials and model.") from exc
     except QueryExpansionError as exc:
         logger.exception("Query expansion failed")
+        raise HTTPException(502, str(exc)) from exc
+    except QueryRewriteError as exc:
+        logger.exception("Question rewriting failed")
         raise HTTPException(502, str(exc)) from exc
     except RerankingError as exc:
         logger.exception("Passage reranking failed")
