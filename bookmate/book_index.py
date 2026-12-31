@@ -3,6 +3,8 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
+from bookmate.chapters import Chapter
+
 
 @dataclass(frozen=True)
 class IndexedBook:
@@ -39,6 +41,36 @@ class BookIndex:
                 )
                 """
             )
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS book_chapters (
+                    book_id TEXT NOT NULL,
+                    number INTEGER NOT NULL,
+                    page INTEGER NOT NULL,
+                    offset INTEGER NOT NULL,
+                    PRIMARY KEY (book_id, number)
+                )
+                """
+            )
+
+    def get_chapters(self, book_id: str) -> list[Chapter]:
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute(
+                "SELECT number, page, offset FROM book_chapters WHERE book_id = ? ORDER BY number",
+                (book_id,),
+            ).fetchall()
+        return [Chapter(*row) for row in rows]
+
+    def save_chapters(self, book_id: str, chapters: list[Chapter]) -> None:
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.executemany(
+                "INSERT INTO book_chapters (book_id, number, page, offset) VALUES (?, ?, ?, ?)",
+                [(book_id, chapter.number, chapter.page, chapter.offset) for chapter in chapters],
+            )
+
+    def remove_chapters(self, book_id: str) -> None:
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM book_chapters WHERE book_id = ?", (book_id,))
 
     def get_summary(self, book_id: str) -> str | None:
         with closing(sqlite3.connect(self.path)) as db:

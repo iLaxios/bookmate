@@ -86,6 +86,38 @@ uv run streamlit run streamlit_app.py --server.address 127.0.0.1
 Open http://127.0.0.1:8501, upload a PDF, click **Index book**, and ask a
 question. API docs: http://127.0.0.1:8000/docs.
 
+### Spoiler-free mode
+
+To use spoiler-free mode, upload the PDF with **Index with chapter metadata**
+selected. This creates a separate index and embeds the book again; existing
+indexes and IDs are unchanged. Chapter-aware indexing currently requires a
+PDF outline with consecutively numbered chapter entries and matching
+`Chapter N` headings and titles on the destination pages. Unsupported or
+ambiguous outlines are rejected rather than searched without a limit.
+
+Enable **Spoiler-free mode**, inspect the detected PDF page numbers, confirm
+that every chapter start and the total chapter count are correct, and select
+the last chapter you have completed. Titles are not displayed. Detection
+cannot establish that an outline is complete, so this verification matters.
+The loader splits text at chapter headings before embedding, including when
+two chapters start on the same PDF page. Front matter and outlined material
+after the last chapter are excluded from spoiler-free searches; if a later
+outline entry marks back matter, its entire starting page is excluded.
+
+In this mode, both Qdrant and BM25 search only chapters 1 through the selected
+chapter, before ranking. The full-book overview is not used for classification;
+the API returns `null` for `classification`. Query rewriting, expansion and
+conversation history are disabled so that previous unrestricted answers cannot
+enter the request. Changing mode, confirmation, or progress clears the UI chat.
+Normal mode retains the existing behavior.
+
+This reduces spoiler risk but **cannot guarantee spoiler-free answers**:
+chapter detection can be wrong or incomplete, a question may contain spoilers,
+and a generative model may use knowledge not present in the retrieved text.
+Indexing still sends the entire book to the configured model provider and,
+when enabled, indexing traces can contain the entire book; do not inspect those
+traces if you want to avoid spoilers.
+
 ## Workflow
 
 1. The PDF loader extracts text with original, one-based PDF page numbers.
@@ -205,8 +237,12 @@ implementing the appropriate contract and wiring it in the factory.
 
 ```bash
 curl -F 'file=@/path/to/book.pdf' http://127.0.0.1:8000/books/upload
+curl -F 'file=@/path/to/book.pdf' -F 'chapter_aware=true' http://127.0.0.1:8000/books/upload
 curl -H 'Content-Type: application/json' \
   -d '{"book_id":"UUID_FROM_UPLOAD","question":"What is the main idea?"}' \
+  http://127.0.0.1:8000/query
+curl -H 'Content-Type: application/json' \
+  -d '{"book_id":"CHAPTER_AWARE_BOOK_ID","question":"What happened?","chapter_limit":1}' \
   http://127.0.0.1:8000/query
 curl -H 'Content-Type: application/json' \
   -d '{"book_id":"UUID_FROM_UPLOAD","question":"Tell me more.","history":[{"role":"user","content":"What is the main idea?"},{"role":"assistant","content":"Previous answer."}]}' \
@@ -214,13 +250,18 @@ curl -H 'Content-Type: application/json' \
 ```
 
 Upload returns `book_id`, `filename`, `page_count`, `chunk_count`, and
-`already_indexed` (true when an existing book was reused). Uploads return 201
+`already_indexed` (true when an existing book was reused), and `chapters`
+(chapter numbers and starting PDF pages, or an empty array for a regular
+index). Uploads return 201
 for both new and reused books for compatibility.
 Query returns `book_id`, `answer`, `classification`, and `sources` (page,
 filename, text). Off-topic and unclear responses have no sources.
 The optional `history` array accepts up to six messages with `user` or
 `assistant` roles and nonblank `content` of at most 4,000 characters each.
 Omitting it keeps questions independent, as in previous versions.
+The optional positive `chapter_limit` enables spoiler-free search and requires
+a chapter-aware book ID; history must be omitted or empty. Out-of-range
+progress and books without verified chapter metadata are rejected.
 Sources are **retrieved passages**, not a guarantee that every passage
 supports every generated claim. The prompt asks the model to abstain when
 the context lacks the answer; groundedness is not mechanically verified.

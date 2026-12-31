@@ -39,9 +39,13 @@ class HybridSearch:
         self._keyword_index = lru_cache(maxsize=4)(self._build_keyword_index)
 
     def _build_keyword_index(
-        self, book_id: str
+        self, book_id: str, chapter_limit: int | None
     ) -> tuple[list[Document], list[set[str]], BM25Plus | None]:
-        documents = self.store.all_chunks(book_id)
+        documents = (
+            self.store.all_chunks(book_id)
+            if chapter_limit is None
+            else self.store.all_chunks(book_id, chapter_limit)
+        )
         tokens = [tokenize(doc.page_content) for doc in documents]
         if not any(tokens):
             return documents, [set() for _ in tokens], None
@@ -49,10 +53,19 @@ class HybridSearch:
 
     @trace(name="hybrid_search", run_type="retriever")
     def candidates(
-        self, book_id: str, question: str, vector: list[float], limit: int
+        self,
+        book_id: str,
+        question: str,
+        vector: list[float],
+        limit: int,
+        chapter_limit: int | None = None,
     ) -> list[Document]:
-        semantic = self.store.search(book_id, vector, limit)
-        documents, token_sets, index = self._keyword_index(book_id)
+        semantic = (
+            self.store.search(book_id, vector, limit)
+            if chapter_limit is None
+            else self.store.search(book_id, vector, limit, chapter_limit)
+        )
+        documents, token_sets, index = self._keyword_index(book_id, chapter_limit)
         query_tokens = tokenize(question)
         keyword = []
         if index is not None and query_tokens:

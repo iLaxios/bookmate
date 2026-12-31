@@ -19,9 +19,11 @@ class BookStore(Protocol):
 
     def validate_book(self, book_id: str, embedding_model: str) -> None: ...
 
-    def search(self, book_id: str, vector: list[float], limit: int) -> list[Document]: ...
+    def search(
+        self, book_id: str, vector: list[float], limit: int, chapter_limit: int | None = None
+    ) -> list[Document]: ...
 
-    def all_chunks(self, book_id: str) -> list[Document]: ...
+    def all_chunks(self, book_id: str, chapter_limit: int | None = None) -> list[Document]: ...
 
     def delete(self, book_id: str) -> None: ...
 
@@ -80,12 +82,27 @@ class QdrantBookStore:
         if points and (points[0].payload or {}).get("embedding_model") != embedding_model:
             raise EmbeddingModelMismatch("The embedding model changed. Re-upload this book.")
 
-    def search(self, book_id: str, vector: list[float], limit: int) -> list[Document]:
+    @staticmethod
+    def _chapter_filter(chapter_limit: int | None) -> models.Filter | None:
+        if chapter_limit is None:
+            return None
+        if chapter_limit < 1:
+            raise ValueError("The completed chapter must be positive.")
+        return models.Filter(
+            must=[
+                models.FieldCondition(key="chapter", range=models.Range(gte=1, lte=chapter_limit))
+            ]
+        )
+
+    def search(
+        self, book_id: str, vector: list[float], limit: int, chapter_limit: int | None = None
+    ) -> list[Document]:
         results = self.client.query_points(
             collection_name=self.collection_name(book_id),
             query=vector,
             limit=limit,
             with_payload=True,
+            query_filter=self._chapter_filter(chapter_limit),
         )
         return [self._document(point) for point in results.points]
 
@@ -95,10 +112,14 @@ class QdrantBookStore:
         return Document(
             id=str(point.id),
             page_content=payload["text"],
-            metadata={"page": payload["page"], "filename": payload["filename"]},
+            metadata={
+                "page": payload["page"],
+                "filename": payload["filename"],
+                **({"chapter": payload["chapter"]} if "chapter" in payload else {}),
+            },
         )
 
-    def all_chunks(self, book_id: str) -> list[Document]:
+    def all_chunks(self, book_id: str, chapter_limit: int | None = None) -> list[Document]:
         documents = []
         offset = None
         while True:
@@ -108,6 +129,7 @@ class QdrantBookStore:
                 offset=offset,
                 with_payload=True,
                 with_vectors=False,
+                scroll_filter=self._chapter_filter(chapter_limit),
             )
             documents.extend(self._document(point) for point in points)
             if offset is None:

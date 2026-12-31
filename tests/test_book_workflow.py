@@ -25,8 +25,10 @@ from streamlit.testing.v1 import AppTest
 
 from bookmate.api import app
 from bookmate.book_index import BookIndex, IndexedBook
+from bookmate.chapters import split_by_chapter
 from bookmate.config import Settings
-from bookmate.errors import BookNotFound, ModelProviderError, RerankingError
+from bookmate.documents import load_pdf
+from bookmate.errors import BookNotFound, InvalidBook, ModelProviderError, RerankingError
 from bookmate.factory import create_service
 from bookmate.providers import create_model_providers
 from bookmate.rag import BookService
@@ -65,6 +67,21 @@ def pdf_bytes(*pages: str, encrypted: bool = False) -> bytes:
                 owner_pw="owner",
                 user_pw="reader",
             )
+        return pdf.tobytes()
+
+
+def chapter_pdf(text: str | None = None, toc: list | None = None) -> bytes:
+    if text is None:
+        text = (
+            "Front matter.\nCHAPTER ONE\nArrival\nApples grow in orchards.\n"
+            "CHAPTER TWO\nDeparture\nThe secret ocean is salty."
+        )
+    if toc is None:
+        toc = [[1, "1 Arrival", 1], [1, "2 Departure", 1]]
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((72, 72), text)
+        pdf.set_toc(toc)
         return pdf.tobytes()
 
 
@@ -1455,3 +1472,214 @@ def test_streamlit_sessions_do_not_share_history(monkeypatch):
     assert not second.exception
     assert requests[0]["history"] == []
     assert len(first.session_state.messages) == 2
+
+
+def test_same_page_chapter_boundaries_are_split_before_chunking():
+    content = chapter_pdf()
+    documents, page_count = load_pdf(content, "book.pdf", 1024 * 1024)
+    segments, chapters = split_by_chapter(content, documents, page_count)
+    assert [(chapter.number, chapter.page) for chapter in chapters] == [(1, 1), (2, 1)]
+    assert [segment.metadata["chapter"] for segment in segments] == [0, 1, 2]
+    assert "secret" not in segments[1].page_content
+    assert "secret" in segments[2].page_content
+    assert "Front matter" not in segments[1].page_content
+
+
+def test_back_matter_stays_excluded_when_its_start_page_has_no_text():
+    with pymupdf.open() as pdf:
+        pdf.new_page().insert_text((72, 72), "CHAPTER ONE\nArrival\nThe story.")
+        pdf.new_page()
+        pdf.new_page().insert_text((72, 72), "Back matter.")
+        pdf.set_toc([[1, "1 Arrival", 1], [1, "Appendix", 2]])
+        content = pdf.tobytes()
+    documents, page_count = load_pdf(content, "book.pdf", 1024 * 1024)
+    segments, _ = split_by_chapter(content, documents, page_count)
+    assert segments[-1].page_content == "Back matter."
+    assert segments[-1].metadata["chapter"] == 0
+
+
+@pytest.mark.parametrize(
+    ("text", "toc"),
+    [
+        ("No chapter headings.", [[1, "1 Arrival", 1]]),
+        ("CHAPTER ONE\nArrival", [[1, "2 Arrival", 1]]),
+        (
+            "CHAPTER ONE\nArrival\nCHAPTER ONE\nArrival",
+            [[1, "1 Arrival", 1]],
+        ),
+        (
+            "CHAPTER ONE\nArrival\nCHAPTER TWO\nDeparture",
+            [[1, "1 Arrival", 1], [1, "Extra section", 1], [1, "2 Departure", 1]],
+        ),
+    ],
+)
+def test_uncertain_chapter_boundaries_fail_closed(text, toc):
+    content = chapter_pdf(text, toc)
+    documents, page_count = load_pdf(content, "book.pdf", 1024 * 1024)
+    with pytest.raises(InvalidBook):
+        split_by_chapter(content, documents, page_count)
+
+
+def test_spoiler_index_filters_both_searches_and_preserves_normal_index(api, service, monkeypatch):
+    content = chapter_pdf()
+    normal = upload(api, content).json()
+    summarize = MagicMock(wraps=service.relevance.summarize)
+    monkeypatch.setattr(service.relevance, "summarize", summarize)
+    response = api.post(
+        "/books/upload",
+        files={"file": ("book.pdf", content, "application/pdf")},
+        data={"chapter_aware": "true"},
+    )
+    assert response.status_code == 201
+    book = response.json()
+    assert book["book_id"] != normal["book_id"]
+    assert book["chapters"] == [{"number": 1, "page": 1}, {"number": 2, "page": 1}]
+    summarize.assert_not_called()
+    repeated = api.post(
+        "/books/upload",
+        files={"file": ("book.pdf", content, "application/pdf")},
+        data={"chapter_aware": "true"},
+    ).json()
+    assert repeated["book_id"] == book["book_id"]
+    assert repeated["already_indexed"] is True
+    assert repeated["chapters"] == book["chapters"]
+    assert BookIndex(service.index.path).get_chapters(book["book_id"]) == (
+        service.index.get_chapters(book["book_id"])
+    )
+
+    book_id = book["book_id"]
+    vector = service.embeddings.embed_query("secret ocean")
+    assert any("secret" in doc.page_content for doc in service.store.search(book_id, vector, 10))
+    assert all(
+        doc.metadata["chapter"] == 1
+        for doc in service.store.search(book_id, vector, 10, chapter_limit=1)
+    )
+    assert all(
+        doc.metadata["chapter"] == 1 for doc in service.store.all_chunks(book_id, chapter_limit=1)
+    )
+    assert any(
+        "secret" in doc.page_content
+        for doc in service.search.candidates(book_id, "secret ocean", vector, 10)
+    )
+    limited = service.search.candidates(book_id, "secret ocean", vector, 10, chapter_limit=1)
+    assert limited and all(doc.metadata["chapter"] == 1 for doc in limited)
+    assert all("secret" not in doc.page_content for doc in limited)
+    assert any(
+        "secret" in doc.page_content
+        for doc in service.search.candidates(book_id, "secret ocean", vector, 10, chapter_limit=2)
+    )
+
+
+def test_spoiler_query_fails_closed_and_never_uses_full_overview(api, service, monkeypatch):
+    from langchain_core.callbacks import BaseCallbackHandler
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+    service.chunk_size = 30
+    service.chunk_overlap = 0
+    service.splitter = RecursiveCharacterTextSplitter(chunk_size=30, chunk_overlap=0)
+    content = chapter_pdf()
+    normal = upload(api, content).json()
+    book = api.post(
+        "/books/upload",
+        files={"file": ("book.pdf", content, "application/pdf")},
+        data={"chapter_aware": "true"},
+    ).json()
+    service.relevance.classify = MagicMock(side_effect=AssertionError("Unsafe classification"))
+    service.search.expand_query = MagicMock(side_effect=AssertionError("Unsafe expansion"))
+    prompts = []
+
+    class CapturePrompt(BaseCallbackHandler):
+        def on_chat_model_start(self, serialized, messages, **kwargs):
+            prompts.extend(messages[0])
+
+    service.llm.callbacks = [CapturePrompt()]
+    service.llm.responses = ['{"ranking":[1]}', "Apples grow in orchards. [Page 1]"]
+    response = api.post(
+        "/query",
+        json={"book_id": book["book_id"], "question": "What grows?", "chapter_limit": 1},
+    )
+    assert response.status_code == 200
+    result = response.json()
+    assert result["classification"] is None
+    assert result["sources"]
+    assert all("secret" not in source["text"] for source in result["sources"])
+    assert any("Rank the supplied passages" in message.content for message in prompts)
+    assert all("secret" not in message.content.lower() for message in prompts)
+    assert all("ocean" not in message.content.lower() for message in prompts)
+    service.relevance.classify.assert_not_called()
+    service.search.expand_query.assert_not_called()
+    for book_id, limit, history in [
+        (normal["book_id"], 1, []),
+        (book["book_id"], 3, []),
+        (book["book_id"], 1, [{"role": "user", "content": "Previous"}]),
+    ]:
+        failure = api.post(
+            "/query",
+            json={
+                "book_id": book_id,
+                "question": "What grows?",
+                "chapter_limit": limit,
+                "history": history,
+            },
+        )
+        assert failure.status_code == 400
+    assert (
+        api.post(
+            "/query",
+            json={"book_id": book["book_id"], "question": "What grows?", "chapter_limit": 0},
+        ).status_code
+        == 422
+    )
+
+
+def test_spoiler_query_abstains_without_passages_and_surfaces_provider_errors(api, service):
+    book = service.upload(chapter_pdf(), "book.pdf", chapter_aware=True)
+    service.search.candidates = MagicMock(return_value=[])
+    request = {"book_id": book["book_id"], "question": "What happened?", "chapter_limit": 1}
+    response = api.post("/query", json=request)
+    assert response.status_code == 200
+    assert response.json()["answer"] == "I can't answer from the chapters you've read."
+    assert response.json()["sources"] == []
+    service.search.candidates.side_effect = ModelProviderError("failure", status_code=429)
+    response = api.post("/query", json=request)
+    assert response.status_code == 502
+    assert "429" in response.json()["detail"]
+
+
+def test_streamlit_spoiler_mode_clears_history_on_progress_change(monkeypatch):
+    requests = []
+    book_id = str(uuid4())
+
+    def respond(url, **kwargs):
+        requests.append(kwargs["json"])
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={"book_id": book_id, "answer": "Answer", "sources": []},
+        )
+
+    monkeypatch.setattr(httpx, "post", respond)
+    screen = AppTest.from_file("../streamlit_app.py")
+    screen.session_state.book = {
+        "book_id": book_id,
+        "filename": "book.pdf",
+        "chapters": [{"number": 1, "page": 1}, {"number": 2, "page": 1}],
+    }
+    screen.session_state.messages = [{"role": "assistant", "content": "Old answer"}]
+    screen.run()
+    next(box for box in screen.checkbox if box.label == "Spoiler-free mode").check().run()
+    assert not screen.session_state.messages
+    assert screen.chat_input[0].disabled
+    next(
+        box for box in screen.checkbox if box.label == "I verified the chapter boundaries"
+    ).check().run()
+    assert screen.chat_input[0].disabled
+    screen.selectbox[0].select(1).run()
+    assert not screen.chat_input[0].disabled
+    screen.chat_input[0].set_value("Question").run()
+    assert requests[0]["chapter_limit"] == 1
+    assert requests[0]["history"] == []
+    assert len(screen.session_state.messages) == 2
+    screen.selectbox[0].select(2).run()
+    assert not screen.session_state.messages
+    assert not screen.exception

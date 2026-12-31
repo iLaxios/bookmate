@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
 from bookmate.config import get_settings
@@ -53,12 +53,18 @@ def model_error_detail(exc: ModelProviderError) -> str:
     return "Model request failed. Check API credentials and model."
 
 
+class ChapterResponse(BaseModel):
+    number: int
+    page: int
+
+
 class UploadResponse(BaseModel):
     book_id: UUID
     filename: str
     page_count: int
     chunk_count: int
     already_indexed: bool
+    chapters: list[ChapterResponse] = Field(default_factory=list)
 
 
 class QueryRequest(BaseModel):
@@ -67,6 +73,7 @@ class QueryRequest(BaseModel):
     history: list[ConversationMessage] = Field(
         default_factory=list, max_length=MAX_HISTORY_MESSAGES
     )
+    chapter_limit: int | None = Field(default=None, ge=1)
 
 
 class Source(BaseModel):
@@ -78,7 +85,7 @@ class Source(BaseModel):
 class QueryResponse(BaseModel):
     book_id: UUID
     answer: str
-    classification: Classification
+    classification: Classification | None
     sources: list[Source]
 
 
@@ -88,7 +95,11 @@ def health() -> dict:
 
 
 @app.post("/books/upload", response_model=UploadResponse, status_code=201)
-def upload_book(service: Service, file: Annotated[UploadFile, File()]) -> dict:
+def upload_book(
+    service: Service,
+    file: Annotated[UploadFile, File()],
+    chapter_aware: Annotated[bool, Form()] = False,
+) -> dict:
     filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
     if not filename.lower().endswith(".pdf"):
         raise HTTPException(400, "Only PDF uploads are supported.")
@@ -96,7 +107,7 @@ def upload_book(service: Service, file: Annotated[UploadFile, File()]) -> dict:
     if len(content) > service.settings.max_upload_bytes:
         raise HTTPException(413, "The PDF exceeds the configured upload limit.")
     try:
-        return service.upload(content, filename)
+        return service.upload(content, filename, chapter_aware)
     except InvalidBook as exc:
         raise HTTPException(400, str(exc)) from exc
     except BookIndexError as exc:
@@ -113,7 +124,11 @@ def upload_book(service: Service, file: Annotated[UploadFile, File()]) -> dict:
 @app.post("/query", response_model=QueryResponse)
 def query_book(body: QueryRequest, service: Service) -> dict:
     try:
-        return service.query(str(body.book_id), body.question.strip(), body.history)
+        return service.query(
+            str(body.book_id), body.question.strip(), body.history, body.chapter_limit
+        )
+    except InvalidBook as exc:
+        raise HTTPException(400, str(exc)) from exc
     except BookNotFound as exc:
         raise HTTPException(404, str(exc)) from exc
     except EmbeddingModelMismatch as exc:
